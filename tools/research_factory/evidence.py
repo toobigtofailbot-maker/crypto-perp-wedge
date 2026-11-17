@@ -541,6 +541,8 @@ def verify_m1_historical_preparation(root, prepared, contract, request, public_o
 
 
 def _load_m1_preparation(root, prepared, contract, request, mapping_version, scratch_root, source_version):
+    from tools.research_autonomy.historical_source_gate import M1ExecutionRequest
+
     source = request.source
     if (contract.data_version != source_version
             or prepared.get("schema_version") != mapping_version
@@ -568,6 +570,25 @@ def _load_m1_preparation(root, prepared, contract, request, mapping_version, scr
         )
     ):
         raise EvidenceBlocked("M1 prepared strategy semantics substitution")
+    if type(request) is M1ExecutionRequest:
+        source_vm_id = original["pre_registration_support"]["variant_manifest_ref"]
+        source_paths = {
+            "spec": canonical_path,
+            "vm": f"research/variant_manifests/{source_vm_id}.variant_manifest.json",
+            "sweep": f"research/sweep_plans/{source.sweep_plan_id}.sweep_plan.json",
+        }
+        if prepared["source_paths"] != source_paths:
+            raise EvidenceBlocked("M1 source parent path substitution")
+        for key, digest in (("vm", source.variant_manifest_sha256), ("sweep", source.sweep_plan_sha256)):
+            committed_json(root, source_paths[key], contract.repo_sha, original=True)
+            if file_hash(root / source_paths[key]) != digest:
+                raise EvidenceBlocked("M1 frozen source parent hash substitution")
+        expected = {row["variant_id"]: row["parameter_values"] for row in prepared["mapping"]}
+        observed = {row["variant_id"]: row["parameter_values"] for row in vm["variant_assignments"]}
+        selected = sweep["test_selection"]["selected_variant_ids"]
+        if (observed != expected or len(vm["variant_assignments"]) != len(expected)
+                or len(selected) != len(expected) or set(selected) != set(expected)):
+            raise EvidenceBlocked("M1 signed prepared assignments substitution")
     return spec, vm, sweep
 
 

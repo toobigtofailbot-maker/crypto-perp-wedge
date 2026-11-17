@@ -60,6 +60,23 @@
     "lineage": { "$ref": "#/definitions/lineage" },
     "review": { "$ref": "#/definitions/review" }
   },
+  "allOf": [
+    {
+      "if": {"properties": {"backtest_assumption_summary": {"properties": {"funding_notional": {"const": "exchange_settlement_mark"}}}}},
+      "then": {
+        "properties": {
+          "data_coverage_summary": {
+            "properties": {
+              "data_slice_identity": {"type": "string", "pattern": "^M1-HISTORICAL-[a-f0-9]{64}$"},
+              "timeframe": {"enum": ["15m", "1h"]},
+              "data_coverage_notes": {"contains": {"type": "string", "pattern": "^funding_input_identity="}}
+            }
+          },
+          "execution_context": {"properties": {"repo_commit": {"type": "string", "pattern": "^[a-f0-9]{40}$"}}}
+        }
+      }
+    }
+  ],
   "definitions": {
     "non_empty_string": { "type": "string", "minLength": 1 },
     "nullable_string": { "type": ["string", "null"] },
@@ -893,7 +910,7 @@
       "properties": {
         "fee_side_assumption": { "$ref": "#/definitions/nullable_string" },
         "exchange_constraint_disclosure": { "$ref": "#/definitions/nullable_string" },
-        "funding_notional": { "type": ["string", "null"], "enum": ["entry_price", "mark_price", "unspecified", null] },
+        "funding_notional": { "type": ["string", "null"], "enum": ["entry_price", "mark_price", "exchange_settlement_mark", "unspecified", null] },
         "slippage_model": { "type": ["string", "null"], "enum": ["fixed_bps", "unspecified", null] },
         "fill_mode": { "type": ["string", "null"], "enum": ["complete", "unspecified", null] },
         "order_size_assumption": { "$ref": "#/definitions/nullable_string" },

@@ -336,7 +336,7 @@ def verify_commitment(root, payload, contract):
     from tools.research_autonomy.m1_source import M1_MAPPING, M1_REAL_MAPPING, M1_REAL_VERSION, M1_VERSION
 
     if getattr(contract, "data_version", None) == M1_REAL_VERSION:
-        raise EvidenceBlocked("M1 historical terminal evidence requires an approved native execution route")
+        return _verify_m1_historical_commitment(root, payload, contract)
     if getattr(contract, "data_version", None) == M1_VERSION:
         raise EvidenceBlocked("M1 TEST_ONLY cannot create a terminal scientific commitment")
     required = {
@@ -458,6 +458,64 @@ def verify_commitment(root, payload, contract):
     elif payload["robustness_sha256"] is not None:
         raise EvidenceBlocked("missing advisory artifact")
     return prepared, m, rows[0]
+
+
+def _verify_m1_historical_commitment(root, payload, contract):
+    from tools.research_autonomy.envelope import content_hash
+    from tools.research_autonomy.historical_source_gate import HistoricalSourceGate, M1ExecutionRequest
+    from tools.research_autonomy.store import ResearchAuthorityStore, _terminal_evidence
+
+    transaction = _terminal_evidence.get()
+    if (transaction is None or type(transaction[0]) is not ResearchAuthorityStore
+            or transaction[2] != Path(root).resolve() or transaction[3] != contract):
+        raise EvidenceBlocked("M1 historical terminal evidence requires an approved native execution route")
+    store, conn, root, _ = transaction
+    path, report = bound_json(root, payload["summary_binding"])
+    _, prepared = bound_json(root, payload["mapping_binding"])
+    receipt = report["custody_receipt"]
+    if report.get("mode") != "OWNER_CONTROLLED" or report.get("schema_version") != "cpw_m1_historical_observation_v2":
+        raise EvidenceBlocked("M1 owner-controlled observation required")
+    request = HistoricalSourceGate(store, root).verify_commit(receipt, _transaction=transaction)
+    study = receipt["study"]
+    if (type(request) is not M1ExecutionRequest or request.contract_hash != contract.contract_hash
+            or study["prepared"] != prepared or receipt["approval_sha256"] != payload["approval_sha256"]
+            or path.relative_to(root).as_posix() != study["output_root"] + "/historical_observation.json"
+            or payload["approval_id"] != receipt["audit_event_id"]
+            or payload["runner_result_sha256"] != file_hash(path)
+            or payload["prepared_hashes"] != prepared["hashes"]
+            or payload["attempt_number"] != 1
+            or any(payload[key] is not None for key in (
+                "fold_binding", "fold_manifest_binding", "fold_sha256", "robustness_binding", "robustness_sha256",
+            ))):
+        raise EvidenceBlocked("M1 terminal receipt binding mismatch")
+    if not store._replay(conn, receipt["audit_event_id"] + ":m1-historical-observation", "nonholdout_read",
+                         {"phase": "m1_historical_observation_v2", "report_sha256": content_hash(report)}):
+        raise EvidenceBlocked("M1 durable historical observation required")
+    populations = report["populations"]
+    expected = {row["variant_id"]: row for row in prepared["mapping"]}
+    if (set(populations) != {"in_sample", "out_of_sample"}
+            or report["populations_sha256"] != content_hash(populations)
+            or len(expected) != prepared["scientific_denominator"]
+            or report["real_scientific_trials"] != len(expected)):
+        raise EvidenceBlocked("M1 partition or population denominator mismatch")
+    selected = expected[payload["variant_id"]]
+    if any(payload[key] != selected[key] for key in (
+        "proposal_id", "scientific_trial_id", "campaign_id", "search_id", "contract_hash", "params_fingerprint",
+    )):
+        raise EvidenceBlocked("M1 trial mapping substitution")
+    rows = []
+    for population in populations.values():
+        runner._validate_in_memory_payload(population)
+        rowset = population["variant_result_rows"]
+        if (len(rowset) != len(expected) or {row["variant_id"] for row in rowset} != set(expected)
+                or any(row["assignment_hash"] != expected[row["variant_id"]]["params_fingerprint"]
+                       or row["data_coverage"]["data_slice_identity"] != request.data_identity for row in rowset)):
+            raise EvidenceBlocked("M1 terminal population substitution")
+        rows.append(next(row for row in rowset if row["variant_id"] == payload["variant_id"]))
+    category = "PERFORMANCE_RESULT" if all(row["outcome_category"] in {"successful", "failed"} for row in rows) else "SOFTWARE_FAILED"
+    if payload["classification"] != category:
+        raise EvidenceBlocked("M1 terminal outcome substitution")
+    return prepared, selected, rows[-1]
 
 
 def load_m1_fixture_preparation(root, prepared, contract, request):

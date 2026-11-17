@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import math
+import hashlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -160,16 +162,67 @@ def _funding_notional(
     entry_fill_price: float,
     current_close_price: float,
     order_size: float,
+    settlement_mark: float | None = None,
 ) -> float:
     """Return deterministic notional for funding cashflows."""
     if mode == "entry_price":
         return abs(entry_fill_price * order_size)
     if mode == "mark_price":
         return abs(current_close_price * order_size)
+    if mode == "exchange_settlement_mark":
+        if settlement_mark is None or not math.isfinite(settlement_mark) or settlement_mark <= 0:
+            raise ValueError("valid exchange settlement mark required")
+        return abs(settlement_mark * order_size)
     raise ValueError(
-        "funding_notional_mode must be 'entry_price' or 'mark_price', "
+        "funding_notional_mode must be 'entry_price', 'mark_price' or 'exchange_settlement_mark', "
         f"got {mode!r}"
     )
+
+
+def settlement_funding_digest(funding: pd.DataFrame) -> str:
+    """Bind exact normalized events. Scientific custody/provenance is checked by the caller."""
+    required = {"funding_rate", "mark_price", "symbol", "source_sha256"}
+    if (not funding.columns.is_unique or not required <= set(funding.columns)
+            or not isinstance(funding.index, pd.DatetimeIndex) or funding.index.tz is None
+            or str(funding.index.tz) != "UTC" or not funding.index.is_unique
+            or not funding.index.is_monotonic_increasing or funding.index.hasnans):
+        raise ValueError("unique UTC settlement events and source columns required")
+    records = []
+    for timestamp, row in funding.iterrows():
+        rate, mark = row["funding_rate"], row["mark_price"]
+        if (timestamp.value % 1_000_000 or isinstance(rate, (bool, np.bool_))
+                or isinstance(mark, (bool, np.bool_))):
+            raise ValueError("invalid settlement timestamp or value")
+        try:
+            rate, mark = float(rate), float(mark)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("invalid settlement rate or mark") from None
+        if (not math.isfinite(rate) or not -1 <= rate <= 1
+                or not math.isfinite(mark) or mark <= 0
+                or not isinstance(row["symbol"], str)
+                or re.fullmatch(r"[A-Z0-9]+USDT", row["symbol"]) is None
+                or not isinstance(row["source_sha256"], str)
+                or re.fullmatch(r"sha256:[0-9a-f]{64}", row["source_sha256"]) is None):
+            raise ValueError("invalid settlement values or source identity")
+        records.append([timestamp.value // 1_000_000, row["symbol"], row["source_sha256"], rate, mark])
+    raw = json.dumps(records, separators=(",", ":"), allow_nan=False).encode("ascii")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _settlement_marks(funding, identity):
+    required = {"instrument", "source_sha256", "provenance_sha256", "events_sha256"}
+    if not isinstance(identity, dict) or set(identity) != required:
+        raise ValueError("explicit settlement source binding required")
+    if (not isinstance(identity["instrument"], str)
+            or re.fullmatch(r"[A-Z0-9]+USDT", identity["instrument"]) is None
+            or any(not isinstance(identity[key], str)
+                   or re.fullmatch(r"sha256:[0-9a-f]{64}", identity[key]) is None
+                   for key in required - {"instrument"})
+            or settlement_funding_digest(funding) != identity["events_sha256"]
+            or not funding["symbol"].eq(identity["instrument"]).all()
+            or not funding["source_sha256"].eq(identity["source_sha256"]).all()):
+        raise ValueError("settlement source or event binding mismatch")
+    return funding["mark_price"].astype(float).to_dict()
 
 
 def _validate_funding_cost_mode(funding_cost_mode: str) -> None:
@@ -336,6 +389,7 @@ def run_backtest(
     min_notional: Optional[float] = None,
     funding_cost_mode: str = _FUNDING_COST_MODE_OFF,
     funding_notional_mode: str = "entry_price",
+    funding_settlement_identity: dict[str, str] | None = None,
     order_size: float = 1.0,
     sizing_mode: str = _SIZING_MODE_FIXED_ORDER_SIZE,
     target_leverage: float = 1.0,
@@ -446,11 +500,21 @@ def run_backtest(
     _validate_positive_optional(lot_size, "lot_size")
     _validate_positive_optional(min_notional, "min_notional")
     _validate_funding_cost_mode(funding_cost_mode)
+    settlement_mode = funding_notional_mode == "exchange_settlement_mark"
+    if settlement_mode and funding_cost_mode != "on":
+        raise ValueError("exchange settlement funding requires funding costs on")
+    if not settlement_mode and funding_settlement_identity is not None:
+        raise ValueError("settlement identity requires exchange settlement funding mode")
+    if settlement_mode:
+        funding = funding.copy(deep=True)
+        funding_settlement_identity = dict(funding_settlement_identity or {})
+    settlement_marks = _settlement_marks(funding, funding_settlement_identity) if settlement_mode else {}
     _funding_notional(
         funding_notional_mode,
         entry_fill_price=1.0,
         current_close_price=1.0,
         order_size=1.0,
+        settlement_mark=1.0 if settlement_mode else None,
     )
     _validate_sizing_mode(sizing_mode)
     dynamic_target_leverage = None
@@ -499,6 +563,10 @@ def run_backtest(
     _gaps_path = gaps_path if gaps_path is not None else _IRREPARABLE_GAPS_PATH
     gaps = _load_irreparable_gaps(_gaps_path)
     irreparable_set = _build_irreparable_set(gaps, stream, interval)
+    if settlement_mode and irreparable_set.intersection(common_idx):
+        raise ValueError("settlement funding requires a complete non-irreparable window")
+    if settlement_mode and ((funding.index < common_idx[0]).any() or (funding.index > common_idx[-1]).any()):
+        raise ValueError("settlement event outside the evaluated bar boundaries")
 
     # ------------------------------------------------------------------
     # Pre-compute funding cashflows
@@ -508,6 +576,11 @@ def run_backtest(
     # (positive funding_rate → longs pay shorts)
     # ------------------------------------------------------------------
     funding_events = funding["funding_rate"].to_dict()  # ts -> rate
+    settlement_events_by_bar = {}
+    if settlement_mode:
+        for timestamp, rate in funding_events.items():
+            current = common_idx[common_idx.searchsorted(timestamp)]
+            settlement_events_by_bar.setdefault(current, []).append((timestamp, rate))
 
     # ------------------------------------------------------------------
     # Bar-by-bar loop
@@ -556,7 +629,9 @@ def run_backtest(
         # ---- Apply funding cashflows that fall in (prev_bar_ts, bar_ts] ----
         if funding_cost_mode == _FUNDING_COST_MODE_ON and i > 0 and position != 0:
             prev_bar_ts = bars[i - 1]
-            for f_ts, rate in funding_events.items():
+            current_events = (settlement_events_by_bar.get(bar_ts, ()) if settlement_mode
+                              else funding_events.items())
+            for f_ts, rate in current_events:
                 if not isinstance(f_ts, pd.Timestamp):
                     f_ts = pd.Timestamp(f_ts)
                 if prev_bar_ts < f_ts <= bar_ts:
@@ -567,6 +642,7 @@ def run_backtest(
                         entry_fill_price=entry_fill_price,
                         current_close_price=close_prices[i],
                         order_size=position_quantity,
+                        settlement_mark=settlement_marks.get(f_ts),
                     )
                     funding_cashflow = -position * rate * notional
                     equity += funding_cashflow
@@ -794,6 +870,9 @@ def run_backtest(
             "min_notional": min_notional,
         },
     }
+
+    if settlement_mode:
+        params_snapshot["funding_settlement_identity"] = dict(funding_settlement_identity)
 
     return BacktestResult(
         equity_curve=equity_series,

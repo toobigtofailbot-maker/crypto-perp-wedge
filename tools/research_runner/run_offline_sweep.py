@@ -9,14 +9,14 @@ import math
 import sys
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pandas as pd
 from jsonschema import Draft7Validator
 
-from lib.backtest import run_backtest
+from lib.backtest import run_backtest, settlement_funding_digest
 from lib.evaluation import max_drawdown, sharpe
 from tools.data.research_feature_table import (
     ResearchFeatureTableError,
@@ -1360,17 +1360,23 @@ def _slice_execution_input_for_evaluation_end(
             f"after truncating to evaluation_end ({evaluation_end.isoformat()}), "
             "fewer than 2 OHLCV rows remain — cannot run backtest"
         )
+    funding = _slice_funding_for_window(execution_input.funding, ohlcv.index[0], evaluation_end)
+    funding_identity = execution_input.funding_input_identity
+    if "settlement_identity" in funding_identity:
+        funding_identity = funding_identity | {"settlement_identity": funding_identity["settlement_identity"] | {
+            "events_sha256": settlement_funding_digest(funding),
+        }}
     return _ExecutionInput(
         mode=execution_input.mode,
         execution_provenance_class=execution_input.execution_provenance_class,
         ohlcv=ohlcv,
-        funding=_slice_funding_for_window(execution_input.funding, ohlcv.index[0], evaluation_end),
+        funding=funding,
         timeframe=execution_input.timeframe,
         data_catalog_ref=execution_input.data_catalog_ref,
         data_slice_identity=execution_input.data_slice_identity,
         environment_summary=execution_input.environment_summary,
         data_coverage_notes=execution_input.data_coverage_notes,
-        funding_input_identity=execution_input.funding_input_identity,
+        funding_input_identity=funding_identity,
         base_input_path=execution_input.base_input_path,
         base_normalized_sha256=execution_input.base_normalized_sha256,
         base_coverage_start_utc_inclusive=execution_input.base_coverage_start_utc_inclusive,
@@ -2029,7 +2035,8 @@ def _run_canonical_15m_backtest(
 ) -> Any:
     if evaluation_end is not None:
         execution_input = _slice_execution_input_for_evaluation_end(execution_input, evaluation_end)
-    fixture_costs = execution_input.funding_input_identity.get("m1_fixture_costs")
+    fixture_costs = (execution_input.funding_input_identity.get("m1_fixture_costs")
+                     or execution_input.funding_input_identity.get("m1_historical_costs"))
     signal = compile_signal(
         strategy_spec,
         variant,
@@ -2053,6 +2060,7 @@ def _run_canonical_15m_backtest(
         exit_fee_side="taker",
         funding_cost_mode=execution_input.funding_input_identity["funding_mode"],
         funding_notional_mode="entry_price" if fixture_costs is None else fixture_costs["funding_notional"],
+        funding_settlement_identity=execution_input.funding_input_identity.get("settlement_identity"),
         order_size=sizing.resolved_order_size,
         sizing_mode=sizing_context.sizing_mode,
         target_leverage=sizing_context.target_leverage,
@@ -2810,7 +2818,8 @@ def _backtest_assumption_summary(
     return {
         "fee_side_assumption": assumptions["fee_side_assumption"] or "taker_entry_taker_exit",
         "exchange_constraint_disclosure": str(assumptions["exchange_constraints_disclosed"]),
-        "funding_notional": "entry_price",
+        "funding_notional": (funding_input_identity.get("m1_historical_costs", {}).get("funding_notional", "entry_price")
+                             if funding_input_identity else "entry_price"),
         "slippage_model": "fixed_bps",
         "fill_mode": "complete",
         "order_size_assumption": order_size_assumption,
@@ -3236,6 +3245,7 @@ def _build_result_population(
     max_workers: int,
     evaluation_start: pd.Timestamp | None = None,
     evaluation_end: pd.Timestamp | None = None,
+    repo_commit: str = "build-test-only",
 ) -> tuple[dict[str, Any], bool]:
     strategy_hash = _sha256_prefixed(strategy_spec)
     manifest_hash = manifest["manifest_hash_pinning"]["manifest_hash"]
@@ -3352,7 +3362,7 @@ def _build_result_population(
             "runner_id": "offline-research-runner",
             "runner_version": RUNNER_VERSION,
             "runner_code_ref": RUNNER_CODE_REF,
-            "repo_commit": "build-test-only",
+            "repo_commit": repo_commit,
             "environment_summary": (
                 execution_input.environment_summary
                 if execution_input is not None
@@ -3687,10 +3697,10 @@ def _m1_object_rows(source, objects):
 def verify_m1_historical_inputs(request, objects, public_manifest):
     """Validate caller-supplied public candidate bytes without opening a reader or trial."""
     from tools.data_ingestion.m1_public_source_probe import validate_public_coverage
-    from tools.research_autonomy.historical_source_gate import M1HistoricalRequest
+    from tools.research_autonomy.historical_source_gate import M1ExecutionRequest, M1HistoricalRequest
     from tools.research_autonomy.m1_source import exact_json
 
-    if type(request) is not M1HistoricalRequest or type(objects) is not tuple or len(objects) != 2:
+    if type(request) not in (M1HistoricalRequest, M1ExecutionRequest) or type(objects) is not tuple or len(objects) != 2:
         raise OfflineSweepError("M1 historical request and exact public source pair required")
     source = request.source
     if (type(public_manifest) is not bytes
@@ -3798,6 +3808,95 @@ def _run_m1_fixture_sweep(spec, manifest, sweep, *, source, objects, seed):
     return payload, aborted
 
 
+def _m1_historical_execution_input(request, objects, public_manifest):
+    """Decode only bytes already delivered by native signed custody."""
+    from tools.research_autonomy.m1_source import exact_json
+
+    coverage = verify_m1_historical_inputs(request, objects, public_manifest)
+    source = request.source
+    if coverage["missing_settlement_marks"] or source.costs.funding_notional != "exchange_settlement_mark":
+        raise OfflineSweepError("M1 exact funding settlement marks and notional required")
+    bars, events = (exact_json(raw, root_type=list) for raw in objects)
+    frame = pd.DataFrame([tuple(float(v) for v in row[1:6]) for row in bars],
+                         index=pd.to_datetime([row[0] for row in bars], unit="ms", utc=True),
+                         columns=REQUIRED_OHLCV_COLUMNS)
+    funding = pd.DataFrame({
+        "funding_rate": [float(row["funding_rate"]) for row in events],
+        "mark_price": [float(row["mark_price"]) for row in events],
+        "symbol": [row["symbol"] for row in events],
+        "source_sha256": [source.funding_sha256] * len(events),
+    }, index=pd.to_datetime([row["exchange_funding_time_ms"] for row in events], unit="ms", utc=True))
+    identity = _funding_input_identity_off() | {
+        "funding_mode": "on", "m1_funding_sha256": source.funding_sha256,
+        "m1_historical_costs": source.costs.model_dump(mode="json"),
+        "settlement_identity": {
+            "instrument": source.instrument, "source_sha256": source.funding_sha256,
+            "provenance_sha256": source.provenance_sha256,
+            "events_sha256": settlement_funding_digest(funding),
+        },
+    }
+    return _ExecutionInput(
+        mode="m1_historical_v2", execution_provenance_class="canonical_offline",
+        ohlcv=frame, funding=funding, timeframe=source.timeframe,
+        data_catalog_ref=source.identity, data_slice_identity=source.identity,
+        environment_summary=[f"M1 {source.instrument} {source.timeframe} source-bound offline study"],
+        data_coverage_notes=[f"M1 source={source.identity}", _funding_identity_note(identity)],
+        funding_input_identity=identity,
+    )
+
+
+def _run_m1_historical_route(spec_path, vm_path, sweep_path, *, custody, seed, output_dir, write):
+    from tools.research_autonomy.historical_source_gate import HistoricalLease, M1ExecutionRequest
+    from tools.research_autonomy.envelope import content_hash
+    from tools.research_autonomy.m1_source import M1StudyQualification, M1_REAL_MAPPING, M1_REAL_ROOT, M1_REAL_VERSION
+    from tools.research_autonomy.m1_study_authorization import execution_marker
+    from tools.research_factory.evidence import _load_m1_preparation
+
+    if type(custody) is not HistoricalLease or type(custody.request) is not M1ExecutionRequest:
+        raise OfflineSweepError("M1 native signed historical lease required")
+    if write:
+        raise OfflineSweepError("M1 canonical publication requires its separate native crossing approval")
+    study, request = custody.study, custody.request
+    prepared = study["prepared"]
+    contract = custody._gate.store.load_contract(request.search_id)
+    expected = [custody._root / prepared["paths"][key] for key in ("spec", "vm", "sweep")]
+    if ([Path(p).absolute() for p in (spec_path, vm_path, sweep_path)] != expected
+            or seed != contract.seed or str(Path(output_dir).absolute()) != str(custody._root / study["output_root"])):
+        raise OfflineSweepError("M1 signed runner arguments mismatch")
+    custody.require_preread([obj.repo_path for obj in request.objects])
+    spec, vm, sweep = _load_m1_preparation(custody._root, prepared, contract, request,
+                                          M1_REAL_MAPPING, M1_REAL_ROOT, M1_REAL_VERSION)
+    if (_declared_non_ohlcv_columns(spec)
+            or sweep["realism_assumptions"]["fee_side_assumption"] != "taker_entry_taker_exit"):
+        raise OfflineSweepError("M1 historical route requires OHLCV-only signals and taker costs")
+    qualification = M1StudyQualification.model_validate(study["qualification"])
+    qualification.require_source(request.source)
+    objects, receipt = custody.read_m1_execution(execution_marker(request, prepared, study["output_root"]))
+    execution = _m1_historical_execution_input(request, objects, qualification.documents["provenance"].encode())
+    populations = {}
+    aborted = False
+    for role, window in (("in_sample", request.source.in_sample), ("out_of_sample", request.source.out_of_sample)):
+        bound = replace(execution, funding_input_identity=execution.funding_input_identity | {
+            "m1_evaluation_partition": {"role": role, **window.model_dump(mode="json")},
+        })
+        population, failed = _build_result_population(
+            spec, vm, sweep, "M1 " + study["authorization"]["mode"], seed, bound,
+            SIZING_MODE_DYNAMIC_EQUITY_TARGET_LEVERAGE, 1.0, 1,
+            evaluation_start=pd.Timestamp(window.start_ms, unit="ms", tz="UTC"),
+            evaluation_end=pd.Timestamp(window.end_ms, unit="ms", tz="UTC"),
+            repo_commit=contract.repo_sha,
+        )
+        _validate_in_memory_payload(population)
+        populations[role] = population
+        aborted = aborted or failed
+    custody.verify_unchanged()
+    return {"schema_version": "cpw_m1_historical_observation_v2",
+            "mode": study["authorization"]["mode"], "not_authority": True,
+            "custody_receipt": receipt, "populations": populations,
+            "populations_sha256": content_hash(populations), "aborted": aborted,
+            "real_scientific_trials": 0 if qualification.mode == "TEST_ONLY" else len(prepared["mapping"])}
+
+
 def run_offline_sweep(
     strategy_spec_path: Path,
     variant_manifest_path: Path,
@@ -3833,8 +3932,22 @@ def run_offline_sweep(
     max_workers: int = DEFAULT_MAX_WORKERS,
     evaluation_start: pd.Timestamp | None = None,
     evaluation_end: pd.Timestamp | None = None,
+    m1_custody=None,
 ) -> dict[str, Any]:
     """Run a deterministic build-and-test-only offline research sweep."""
+    if m1_custody is not None:
+        if (funding_cost_mode != "on" or any((canonical_15m, canonical_30m, canonical_1h, canonical_4h, canonical_1d, walkforward))
+                or any(value is not None for value in (
+                    ohlcv_input_path, funding_provenance_path, funding_data_root, d4_catalog_slice_path,
+                    d2_import_report_path, d4h_catalog_slice_path, d4h_validation_report_path,
+                    d4h_derivation_report_path, research_feature_manifest_path, research_feature_input_path,
+                    evaluation_start, evaluation_end, walkforward_is_bars, walkforward_oos_bars,
+                    walkforward_step_bars, walkforward_max_windows,
+                )) or max_workers != 1 or target_leverage != 1.0):
+            raise OfflineSweepError("M1 requires its signed source and partition route exclusively")
+        return _run_m1_historical_route(strategy_spec_path, variant_manifest_path, sweep_plan_path,
+                                        custody=m1_custody, seed=deterministic_seed,
+                                        output_dir=output_dir, write=write_result_population)
     if deterministic_seed is None:
         raise OfflineSweepError("deterministic_seed must be fixed")
     if walkforward and write_result_population:

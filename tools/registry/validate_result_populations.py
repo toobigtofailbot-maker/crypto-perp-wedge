@@ -1212,6 +1212,7 @@ def validate_result_populations(
             sweep_plans_dir,
         )
         errors.extend(parent_errors)
+        errors.extend(_validate_m1_settlement_identity(path, payload, strategy_spec))
         errors.extend(_validate_denominator_integrity(path, payload, manifest, sweep_plan))
         errors.extend(_validate_complete_population(path, payload, manifest))
         errors.extend(_validate_result_rows(path, payload))
@@ -1223,6 +1224,33 @@ def validate_result_populations(
         errors.extend(_validate_forbidden_keys(path, payload))
 
     return errors
+
+
+def _validate_m1_settlement_identity(path, payload, strategy_spec):
+    """The additive funding mode is restricted to explicit M1 source/cost identities."""
+    if payload["backtest_assumption_summary"]["funding_notional"] != "exchange_settlement_mark":
+        return []
+    from tools.research_autonomy.m1_source import exact_json
+    import re
+
+    try:
+        notes = payload["data_coverage_summary"]["data_coverage_notes"]
+        matches = [note.split("=", 1)[1] for note in notes if note.startswith("funding_input_identity=")]
+        if len(matches) != 1:
+            raise ValueError("exactly one M1 funding identity required")
+        identity = exact_json(matches[0])
+        binding = identity["settlement_identity"]
+        if (identity["funding_mode"] != "on"
+                or identity["m1_historical_costs"]["funding_notional"] != "exchange_settlement_mark"
+                or set(binding) != {"instrument", "source_sha256", "provenance_sha256", "events_sha256"}
+                or identity["m1_funding_sha256"] != binding["source_sha256"]
+                or strategy_spec is None or strategy_spec["instruments"]["symbols"] != [binding["instrument"]]
+                or any(re.fullmatch(r"sha256:[0-9a-f]{64}", binding[key]) is None
+                       for key in ("source_sha256", "provenance_sha256", "events_sha256"))):
+            raise ValueError("M1 settlement funding source or instrument mismatch")
+    except (ValueError, KeyError, TypeError):
+        return [f"{path}: exact M1 settlement funding identity required"]
+    return []
 
 
 def main() -> int:

@@ -4,6 +4,7 @@ import copy
 import json
 import math
 import subprocess
+import shutil
 import time
 from pathlib import Path
 
@@ -77,9 +78,32 @@ def _objects(repo, symbol, clock, *, historical=False):
 
 
 def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
-               protected_start=END + 10 * 86_400_000, historical=False):
+               protected_start=END + 10 * 86_400_000, historical=False,
+               native_parent=None, source_transform=None):
     repo, intent, envelope, request = fixture_inputs(tmp_path)
     _metadata(repo, symbol, clock)
+    spec_path, vm_path, sweep_path = SPEC, VM, SWEEP
+    spec_id = "STRAT-SPEC-0003"
+    if native_parent is not None:
+        shutil.copytree(native_parent / "research/strategy_specs", repo / "research/strategy_specs", dirs_exist_ok=True)
+        shutil.copytree(native_parent / "research/canonical_crossing_audit", repo / "research/canonical_crossing_audit", dirs_exist_ok=True)
+        shutil.copytree(native_parent / "scratch", repo / "scratch", dirs_exist_ok=True)
+        spec_id = "STRAT-SPEC-9999"
+        spec_path = "research/strategy_specs/STRAT-SPEC-9999.strategy_spec.json"
+        vm_path = "research/variant_manifests/VM-9999.variant_manifest.json"
+        sweep_path = "research/sweep_plans/SWEEP-PLAN-9999.sweep_plan.json"
+        spec = json.loads((repo / spec_path).read_text())
+        vm = json.loads((ROOT / "research/variant_manifests/VM-0006.variant_manifest.json").read_text())
+        vm = json.loads(json.dumps(vm).replace("VM-0006", "VM-9999").replace("STRAT-SPEC-0006", spec_id))
+        vm["parent_strategy_spec"]["strategy_spec_hash"] = mapper.runner._sha256_prefixed(spec)
+        vm["manifest_hash_pinning"]["manifest_hash"] = mapper.runner._sha256_prefixed(
+            {k: mapper._get(vm, k) for k in vm["manifest_hash_pinning"]["hash_scope"]})
+        sweep = json.loads((ROOT / "research/sweep_plans/SWEEP-PLAN-0006.sweep_plan.json").read_text())
+        sweep = json.loads(json.dumps(sweep).replace("SWEEP-PLAN-0006", "SWEEP-PLAN-9999")
+                           .replace("VM-0006", "VM-9999").replace("STRAT-SPEC-0006", spec_id).replace("4h", clock))
+        sweep["parent_variant_manifest"]["manifest_hash"] = vm["manifest_hash_pinning"]["manifest_hash"]
+        (repo / vm_path).write_text(json.dumps(vm))
+        (repo / sweep_path).write_text(json.dumps(sweep))
     (repo / ".gitignore").write_text("/.cpw/\n/scratch/\n", encoding="utf-8")
     objects = _objects(repo, symbol, clock, historical=historical)
     version = M1_REAL_VERSION if historical else M1_VERSION
@@ -91,8 +115,8 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
         "quote_and_margin_asset": "USDT", "epoch_id": f"TEST-EPOCH-{symbol}",
         "epoch_window": window, "effective_window": window,
         "ohlcv_sha256": objects[0]["sha256"], "funding_sha256": objects[1]["sha256"],
-        "funding_source": "TEST_ONLY_SYNTHETIC_8H", "variant_manifest_sha256": mapper.file_hash(repo / VM),
-        "sweep_plan_id": "SWEEP-PLAN-0003", "sweep_plan_sha256": mapper.file_hash(repo / SWEEP),
+        "funding_source": "TEST_ONLY_SYNTHETIC_8H", "variant_manifest_sha256": mapper.file_hash(repo / vm_path),
+        "sweep_plan_id": Path(sweep_path).name.split(".")[0], "sweep_plan_sha256": mapper.file_hash(repo / sweep_path),
         "costs": {"qualification": "TEST_ONLY", "fee_bps_taker": 5, "fee_bps_maker": 2,
                   "slippage_bps": 3, "funding_notional": "entry_price"},
     }
@@ -109,6 +133,8 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
             qualification="HISTORICAL_EVIDENCE_REQUIRED", fee_epoch=window, fee_schedule_sha256=digest,
             slippage_model_sha256=digest, funding_notional_approval_sha256=digest,
         )
+    if source_transform is not None:
+        source_transform(repo, source_fields, objects)
     source_model = M1HistoricalSource if historical else M1Source
     source = source_model.model_validate_json(json.dumps(source_fields))
     (repo / CELL_PATH).parent.mkdir(parents=True)
@@ -128,9 +154,14 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
                    ("center_lookback_bars", 50, 100, 50), ("vol_lookback_bars", 30, 50, 20),
                    ("trend_lookback_bars", 100, 200, 100),
                )]
+    if native_parent is not None:
+        parameters = spec["free_parameters"]["parameters"]
+        domains = [dict(name=p["name"], kind="int", required=True, low=min(p["allowed_values"]),
+                        high=max(p["allowed_values"]), step=p["allowed_values"][1] - p["allowed_values"][0], choices=[])
+                   for p in parameters]
     env = envelope.model_dump(mode="json")
     env["repo_sha"] = head
-    env["surface"].update(instruments=[symbol], timeframes=[clock], strategy_spec_ids=["STRAT-SPEC-0003"],
+    env["surface"].update(instruments=[symbol], timeframes=[clock], strategy_spec_ids=[spec_id],
                           data_source_classes=[source_class])
     policy = env["search_policy"]
     policy["parameter_domains"] = domains
@@ -153,8 +184,8 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
     payload = request.model_dump(mode="json")
     prefix = "FIXTURE-HISTORICAL" if historical else "TEST-ONLY"
     payload.update(campaign_id=f"{prefix}-CAMPAIGN", search_id=f"{prefix}-SEARCH",
-                   intent_sha256=intent.content_sha256, strategy_spec_id="STRAT-SPEC-0003",
-                   strategy_spec_evidence=binding(SPEC), data_identity=source.identity,
+                   intent_sha256=intent.content_sha256, strategy_spec_id=spec_id,
+                   strategy_spec_evidence=binding(spec_path), data_identity=source.identity,
                    data_version=version, data_evidence=binding(CELL_PATH), instrument=symbol,
                    data_source_class=source_class, parameter_space=domains, split_protocol=split)
     request = BoundedSearchRequest.model_validate_json(json.dumps(payload))

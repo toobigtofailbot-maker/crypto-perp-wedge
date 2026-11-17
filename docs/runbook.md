@@ -656,3 +656,13 @@ loss. Full historical recovery and authenticated venue reconciliation remain
 future operational-readiness gates. Do not reset a namespace to resume it. Fixture observations are for Side 25
 read-only review and carry no research, promotion, credential, or trading
 authority.
+
+## Lane B B1 native Binance USD-M DEMO offline proof
+
+From the repository root in the isolated NautilusTrader 1.231.0 environment,
+run `python -B -m tools.nautilus_adapter.binance_testnet_runner --offline
+--profile NONCAPITAL_BINANCE_USDM_DEMO --symbols BTCUSDT ETHUSDT` in a process
+with external network access disabled. The runner uses synthetic private
+transport responses and can load SOLUSDT as a third configured instrument.
+There is no persistent proof service. End the process to discard its native
+cache. Physical account operations require the separate B1-E owner gate.

@@ -1,0 +1,241 @@
+"""B1 DEMO-only admission and native observations. Physical access stays gated.
+
+No credentials are read here. Offline transport injection is owned by the manual
+proof runner. Native Nautilus owns orders, positions, account and reconciliation.
+"""
+from __future__ import annotations
+
+from decimal import Decimal as D, InvalidOperation
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+
+PROFILE = "NONCAPITAL_BINANCE_USDM_DEMO"
+VERSION = "1.231.0"
+HOLD = "FROZEN / RECONCILIATION_REQUIRED / NO_NEW_ORDERS / NO_RESUME"
+URLS = {"rest": "https://demo-fapi.binance.com", "stream": "wss://demo-fstream.binance.com",
+        "public_stream": "wss://demo-fstream.binance.com",
+        "ws_api": "wss://testnet.binancefuture.com/ws-fapi/v1"}
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def validate_profile(config):
+    require(not ({"BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_ED25519_API_KEY",
+                  "BINANCE_ED25519_API_SECRET"} & set(os.environ)), "LIVE credential names present; refused")
+    require(isinstance(config, dict) and set(config) == {"profile", "trader_id", "symbols"},
+            "B1 profile fields refused")
+    require(config["profile"] == PROFILE, "B1 requires explicit noncapital DEMO profile")
+    require(isinstance(config["trader_id"], str) and
+            re.fullmatch(r"CPWB1-[0-9a-f]{12}", config["trader_id"]), "task trader identity required")
+    symbols = config["symbols"]
+    require(isinstance(symbols, list) and 2 <= len(symbols) <= 3 and
+            all(isinstance(s, str) and re.fullmatch(r"[A-Z0-9]{2,16}USDT", s) for s in symbols)
+            and len(set(symbols)) == len(symbols), "two or three distinct USD-M symbols required")
+
+
+def native_routes():
+    require(importlib.metadata.version("nautilus-trader") == VERSION, "unverified native pin")
+    from nautilus_trader.adapters.binance.common.enums import BinanceAccountType as A, BinanceEnvironment as E
+    from nautilus_trader.adapters.binance.common import urls
+    functions = {"rest": urls.get_http_base_url, "stream": urls.get_ws_base_url,
+                 "public_stream": urls.get_ws_public_base_url, "ws_api": urls.get_ws_api_base_url}
+    actual = {name: f(A.USDT_FUTURES, E.DEMO, False) for name, f in functions.items()}
+    require(actual == URLS, "pinned DEMO endpoint mismatch; no override permitted")
+    return actual
+
+
+def physical_node(config, permit=None):
+    """No physical card has been installed/verified for B1. Refuse before imports or credentials.
+
+    A supplied JSON/dict/string is never an owner approval. The future exact
+    physical action gate must be reviewed separately before enabling this path.
+    """
+    validate_profile(config)
+    raise PermissionError("B1-E exact owner action permit not installed; " + HOLD)
+
+
+def offline_config(config):
+    """Native node configuration for the transport-injected offline harness only."""
+    validate_profile(config)
+    native_routes()
+    from nautilus_trader.adapters.binance.common.enums import BinanceAccountType as A, BinanceEnvironment as E
+    from nautilus_trader.adapters.binance.config import (
+        BinanceDataClientConfig, BinanceExecClientConfig, BinanceInstrumentProviderConfig,
+    )
+    from nautilus_trader.common import Environment
+    from nautilus_trader.config import LiveExecEngineConfig, LoggingConfig, TradingNodeConfig
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    provider = BinanceInstrumentProviderConfig(load_ids=frozenset(
+        InstrumentId.from_str(s + "-PERP.BINANCE") for s in config["symbols"]))
+    common = dict(account_type=A.USDT_FUTURES, environment=E.DEMO, us=False,
+                  api_key="B1-OFFLINE-NOT-A-CREDENTIAL", api_secret="B1-OFFLINE-NOT-A-CREDENTIAL",
+                  instrument_provider=provider)
+    return TradingNodeConfig(environment=Environment.SANDBOX, trader_id=config["trader_id"],
+        logging=LoggingConfig(log_level="ERROR"),
+        exec_engine=LiveExecEngineConfig(reconciliation=True, filter_position_reports=False,
+            filter_unclaimed_external_orders=False, generate_missing_orders=False,
+            allow_overfills=False, inflight_check_interval_ms=0),
+        data_clients={"BINANCE": BinanceDataClientConfig(**common, update_instruments_interval_mins=None)},
+        exec_clients={"BINANCE": BinanceExecClientConfig(**common, use_reduce_only=True,
+            use_trade_lite=False, use_position_ids=False, futures_leverages=None, futures_margin_types=None)},
+        timeout_connection=3, timeout_reconciliation=2, timeout_portfolio=2,
+        timeout_disconnection=2, timeout_post_stop=0)
+
+
+def decimal(value):
+    require(type(value) in (str, D), "exact Decimal/string required")
+    try:
+        number = D(value)
+    except InvalidOperation:
+        raise ValueError("invalid decimal amount") from None
+    require(number.is_finite(), "nonfinite amount")
+    return number
+
+
+def plan_order(instrument, quote, current, target, *, now_ns, free_balance, exposures,
+               order_cap, gross_cap, net_cap, fee_reserve, reference=None, max_age_ns=5_000_000_000):
+    """Pure basket admission, not an OMS; settled native exposure is required."""
+    current, target = decimal(current), decimal(target)
+    values = [decimal(v) for v in (free_balance, order_cap, gross_cap, net_cap, fee_reserve)]
+    free, cap, gross, net, fee = values
+    require(min(free, cap, gross, net) > 0 and fee >= 0, "invalid risk caps")
+    require(instrument.id == quote.instrument_id and not instrument.is_inverse
+            and instrument.quote_currency.code == instrument.settlement_currency.code == "USDT",
+            "wrong USD-M instrument")
+    require(0 < quote.ts_event <= quote.ts_init <= now_ns and now_ns - quote.ts_event <= max_age_ns,
+            "stale quote; HOLD")
+    bid, ask = quote.bid_price.as_decimal(), quote.ask_price.as_decimal()
+    step, tick = instrument.size_increment.as_decimal(), instrument.price_increment.as_decimal()
+    require(0 < bid <= ask and bid % tick == ask % tick == 0, "invalid price filter")
+    require(current * target >= 0, "cross-zero requires separately settled flat cycle")
+    delta = target - current
+    require(delta != 0, "no order needed")
+    qty = abs(delta)
+    require(qty % step == 0 and instrument.min_quantity.as_decimal() <= qty <=
+            instrument.max_quantity.as_decimal(), "quantity filter")
+    filters = {f["filterType"]: f for f in instrument.info["filters"]}
+    market = filters["MARKET_LOT_SIZE"]
+    mstep = decimal(market["stepSize"])
+    require((mstep == 0 or qty % mstep == 0) and decimal(market["minQty"]) <= qty <=
+            decimal(market["maxQty"]), "market quantity filter")
+    if "PERCENT_PRICE" in filters:
+        require(reference is not None and 0 < reference[1] <= now_ns and
+                now_ns - reference[1] <= max_age_ns, "venue percent-price reference unavailable; HOLD")
+        ref = decimal(reference[0])
+        bands = filters["PERCENT_PRICE"]
+        require(ref > 0 and bid >= ref * decimal(bands["multiplierDown"]) and
+                ask <= ref * decimal(bands["multiplierUp"]), "venue percent-price band")
+    require("PERCENT_PRICE_BY_SIDE" not in filters, "unsupported side-specific price bands; HOLD")
+    require(qty * bid >= instrument.min_notional.as_decimal(), "minimum notional")
+    require(qty <= (quote.ask_size if delta > 0 else quote.bid_size).as_decimal(), "insufficient depth")
+    notional = qty * ask
+    require(notional <= cap, "order cap")
+    require(str(instrument.id) in exposures, "missing settled symbol exposure")
+    projected = {k: decimal(v) for k, v in exposures.items()}
+    require(projected[str(instrument.id)] == current * ask, "settled exposure mismatch")
+    projected[str(instrument.id)] = target * ask
+    require(sum(abs(v) for v in projected.values()) <= gross, "gross cap")
+    require(abs(sum(projected.values())) <= net, "net cap")
+    require(max(D(0), abs(target) - abs(current)) * ask + notional * fee < free,
+            "free balance with explicit fee reserve")
+    return {"side": "BUY" if delta > 0 else "SELL", "quantity": qty,
+            "reduce_only": abs(target) < abs(current), "notional": notional}
+
+
+def prepare_offline_order(state, intent, quotes, *, now_ns, limits, reference=None):
+    """Bounded TEST_ONLY intent -> native order; caller never gets physical permission.
+
+    Native cache supplies idempotency and settled account/position truth. There is
+    no second durable request ledger and no retry of a partially completed target.
+    """
+    from nautilus_trader.model.identifiers import ClientOrderId
+    from nautilus_trader.model.enums import OrderSide
+    from nautilus_trader.model.currencies import USDT
+
+    require(set(intent) == {"request_id", "instrument_id", "target_qty"}, "intent fields refused")
+    require(isinstance(intent["request_id"], str) and re.fullmatch(r"[a-z0-9-]{1,24}", intent["request_id"]),
+            "invalid task request identity")
+    digest = hashlib.sha256(json.dumps(intent, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    cache = state.node.kernel.cache
+    identity = ClientOrderId("B1-" + intent["request_id"])
+    previous = cache.order(identity)
+    if previous is not None:
+        require(previous.tags == ["B1-CONTENT-" + digest], "duplicate request content mismatch; HOLD")
+        return None
+    require(state.client._is_dual_side_position is False, "one-way mode not verified")
+    require(not cache.orders_open() and not cache.orders_inflight(), "unsettled/external order; HOLD")
+    instruments = {str(i.id): i for i in state.client._instrument_provider.list_all()}
+    require(intent["instrument_id"] in instruments, "instrument not configured")
+    instrument = instruments[intent["instrument_id"]]
+    positions = cache.positions_open()
+    require(all(str(p.instrument_id) in instruments and p.strategy_id == state.strategy.id for p in positions),
+            "unknown/external position; HOLD")
+    require(set(quotes) == set(instruments), "complete cross-symbol valuation required; HOLD")
+    quantities = {}
+    for position in positions:
+        key = str(position.instrument_id)
+        require(key not in quantities, "native netting discrepancy; HOLD")
+        quantities[key] = position.signed_decimal_qty()
+    exposures = {}
+    for key, tick in quotes.items():
+        require(str(tick.instrument_id) == key and 0 < tick.ts_event <= tick.ts_init <= now_ns
+                and now_ns - tick.ts_event <= 5_000_000_000
+                and 0 < tick.bid_price.as_decimal() <= tick.ask_price.as_decimal(),
+                "stale or mismatched portfolio quote; HOLD")
+        exposures[key] = quantities.get(key, D(0)) * tick.ask_price.as_decimal()
+    current = quantities.get(intent["instrument_id"], D(0))
+    accounts = cache.accounts()
+    require(len(accounts) == 1, "native account missing or ambiguous")
+    event = accounts[0].last_event
+    require(0 < event.ts_event <= now_ns and now_ns - event.ts_event <= 5_000_000_000,
+            "native account snapshot stale")
+    # Native WS balance parser has no trustworthy free-margin derivation. Require REST info.
+    require("available_balance" in event.info, "available margin missing; HOLD")
+    free = min(accounts[0].balance_free(USDT).as_decimal(), decimal(event.info["available_balance"]))
+    plan = plan_order(instrument, quotes[intent["instrument_id"]], current, intent["target_qty"], now_ns=now_ns,
+        free_balance=free, exposures=exposures,
+        reference=reference, **limits)
+    return state.strategy.order_factory.market(instrument.id,
+        OrderSide.BUY if plan["side"] == "BUY" else OrderSide.SELL,
+        instrument.make_qty(plan["quantity"]), reduce_only=plan["reduce_only"],
+        client_order_id=identity, tags=["B1-CONTENT-" + digest])
+
+
+def reconciliation_hold(*, complete=False, one_way=False, fresh=False, known_history=False):
+    """Even a successful read-only reconciliation cannot authorize restart/resume."""
+    return {"decision": HOLD, "resume": False, "new_orders": False,
+            "snapshot_observable": all((complete, one_way, fresh, known_history))}
+
+
+def observations(node):
+    """Read native state; never recompute an authoritative PnL or cash ledger."""
+    cache = node.kernel.cache
+    orders = sorted(cache.orders(), key=lambda o: str(o.client_order_id))
+    def account_summary(account):
+        event = account.last_event
+        raw = type(event).to_dict(event)
+        return {"source": "TESTNET_SIMULATED", "ts_event": event.ts_event,
+                "balances": raw["balances"], "margins": raw["margins"],
+                "wallet": {key: event.info[key] for key in (
+                    "total_wallet_balance", "total_margin_balance", "total_initial_margin",
+                    "total_maint_margin", "total_unrealized_profit", "available_balance",
+                ) if key in event.info}}
+
+    return {"environment": "DEMO", "classification": "ENGINEERING_OFFLINE_ONLY",
+        "decision": HOLD, "native_version": VERSION,
+        "orders": [type(o).to_dict(o) for o in orders],
+        "positions": [type(p).to_dict(p) for p in cache.positions()],
+        "accounts": [account_summary(a) for a in cache.accounts()],
+        "sources": {"orders": "NATIVE_DERIVED", "positions": "NATIVE_DERIVED",
+                    "order_events": "NATIVE_DERIVED", "commission_input": "TESTNET_SIMULATED"},
+        "order_events": [type(e).to_dict(e) for o in orders for e in o.events],
+        "funding_cash": {"source": "UNAVAILABLE", "value": None},
+        "mark_index": {"source": "NOT_OBSERVED", "value": None},
+        "economic_qualification": False}

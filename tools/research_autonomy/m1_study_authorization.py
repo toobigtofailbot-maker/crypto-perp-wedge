@@ -207,78 +207,10 @@ def execution_marker(request, prepared, output_root):
     }
 
 
-def _verify_m1_gate_c(root, contract, source, evidence, mode):
-    """Read-only reproduction of the native Spec crossing. It grants no study authority."""
-    from tools.canon_intake import spec_writer as writer
-    from tools.research_factory.original_source import _committed, digest, path, semantic_hash
-    from .m1_source import exact_json
-
-    if type(evidence) is not dict or set(evidence) != {"gate_c_approval"}:
-        raise Refused("M1_NATIVE_GATE_C_REQUIRED")
-    relative = f"research/strategy_specs/{contract.strategy_spec_id}.strategy_spec.json"
-    spec_raw = _committed(root, relative, contract.repo_sha)
-    spec = exact_json(spec_raw)
-    golden = exact_json(_committed(root, "research/strategy_specs/STRAT-SPEC-0003.strategy_spec.json", contract.repo_sha))
-    if (contract.strategy_spec_id == "STRAT-SPEC-0003" or semantic_hash(spec) == semantic_hash(golden)
-            or digest(spec_raw) != contract.strategy_spec_hash):
-        raise Refused("M1_ORIGINAL_PARENT_REQUIRED")
-    gate_path = evidence["gate_c_approval"]
-    if (not isinstance(gate_path, str) or not gate_path.startswith("scratch/")
-            or not gate_path.endswith(".json") or gate_path.startswith(M1_REAL_ROOT + "sources/")):
-        raise Refused("M1_GATE_C_METADATA_PATH")
-    gate_raw = path(root, gate_path).read_bytes()
-    gate = exact_json(gate_raw)
-    records = [exact_json(line) for line in _committed(root, writer.AUDIT_PATH.as_posix(), contract.repo_sha).splitlines() if line.strip()]
-    matched = [r for r in records if r.get("canonical_target_path") == relative]
-    if len(matched) != 1 or len([r for r in records if r.get("approval_id") == gate.get("approval_id")]) != 1:
-        raise Refused("M1_GATE_C_AUDIT")
-    audit = matched[0]
-    if (digest(gate_raw) != source.gate_c_approval_sha256
-            or audit.get("approval_record_sha256") != source.gate_c_approval_sha256
-            or audit.get("approved_content_sha256") != contract.strategy_spec_hash
-            or audit.get("schema_version") != "gate_c_strategy_spec_write_audit_v1"
-            or audit.get("writer_version") != writer.WRITER_VERSION
-            or audit.get("validation_outcome") != "passed_before_write"
-            or audit.get("approved_by") != "Karl" or gate.get("approved_by") != "Karl"
-            or gate.get("approval_scope") != "one_append_only_canonical_strategy_spec_write"
-            or gate.get("authorizes_execution") is not False or gate.get("content_reviewed") is not True
-            or audit.get("source_hashes") != gate.get("source_hashes")):
-        raise Refused("M1_GATE_C_CONTENT_BINDING")
-    scope = writer.validate_approval_scope(gate)
-    if scope is None or scope["mode"] != mode:
-        raise Refused("M1_GATE_C_MODE_SCOPE")
-    if (audit.get("m1_scope") != scope
-                              or audit.get("approval_schema_version") != writer.M1_APPROVAL_VERSION):
-        raise Refused("M1_GATE_C_SCOPE_BINDING")
-    draft_id = gate["source_draft_id"]
-    if not isinstance(draft_id, str) or writer.DRAFT_ID_RE.fullmatch(draft_id) is None:
-        raise Refused("M1_GATE_C_DRAFT_ID")
-    expected_paths = {
-        "source_draft": (writer.DRAFT_ROOT / f"{draft_id}.draft_packet.json").as_posix(),
-        "review_trail": (writer.REVIEW_ROOT / f"{draft_id}.review_events.jsonl").as_posix(),
-        "eligibility_report": f"scratch/WP-CANON-ELIGIBILITY-VALIDATOR-01/reports/{draft_id}.eligibility_report.json",
-    }
-    for key, expected_path in expected_paths.items():
-        if gate[key]["path"] != expected_path:
-            raise Refused("M1_GATE_C_SOURCE_ROLE")
-        path(root, expected_path)
-    refs = {key: writer._verify_ref(root, gate[key], key) for key in expected_paths}
-    for key, ref in refs.items():
-        path(root, ref[0])
-        if (audit[key]["path"], audit[key]["sha256"]) != ref[:2]:
-            raise Refused("M1_GATE_C_SOURCE_BINDING")
-    writer._validate_draft(exact_json(refs["source_draft"][3]), refs["source_draft"][0],
-                           gate["source_draft_id"], gate["source_hashes"])
-    reviews = writer._validate_reviews(refs["review_trail"][3], gate["source_draft_id"])
-    writer._validate_eligibility(exact_json(refs["eligibility_report"][3]), gate["source_draft_id"], refs, reviews)
-    writer._independent_checks(spec, relative, refs, gate["approval_id"], m1_scope=scope)
-    source.require_spec(spec)
-
-
 def verify_m1_execution_scope(conn, gate, study, request, *, consumed):
     """No token or caller-supplied key can replace a current native owner record."""
     from .m1_source import M1StudyQualification
-    from tools.research_factory.evidence import _load_m1_preparation
+    from tools.research_factory.evidence import _load_m1_preparation, _verify_m1_gate_c
 
     if type(study) is not dict or set(study) != {
         "authorization", "handoff", "prepared", "qualification", "original_evidence", "output_root",

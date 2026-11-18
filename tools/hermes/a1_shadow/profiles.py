@@ -46,7 +46,7 @@ def setup(home, output, model):
                         ("=" in line and not line.split("=", 1)[1].strip().strip("\"'"))
                         for line in template.read_text().splitlines()), "PROFILE_CREDENTIAL_INHERITANCE")
             template.unlink()  # Remove only the observed credential-free upstream template.
-        config = {"_config_version": 46, "model": {"provider": "openai", "default": model},
+        config = {"_config_version": 46, "model": {"provider": "openai-codex", "default": model},
                   "toolsets": [], "platform_toolsets": {"cli": []},
                   "agent": {"max_turns": 1, "coding_context": "off"},
                   "plugins": {"enabled": []}, "mcp_servers": {}, "skills": {"project_discovery": False},

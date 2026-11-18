@@ -59,7 +59,7 @@ def verify_pin(source):
     return module
 
 
-def native_graph(snapshot, source, output, model, callback):
+def native_graph(snapshot, source, output, model, callback, *, reasoning=None):
     module = verify_pin(source)
     from tradingagents.agents import tools
     from tradingagents.default_config import build_default_config
@@ -67,11 +67,11 @@ def native_graph(snapshot, source, output, model, callback):
     out = Path(output)
     out.mkdir(exist_ok=False)
     cfg = build_default_config()
-    cfg.update(llm_provider="openai", quick_think_provider="openai", deep_think_provider="openai",
+    cfg.update(llm_provider="chatgpt", quick_think_provider="chatgpt", deep_think_provider="chatgpt",
                quick_think_llm=model, deep_think_llm=model, backend_url=None,
                quick_think_backend_url=None, deep_think_backend_url=None,
                max_debate_rounds=1, max_risk_discuss_rounds=1, max_tool_rounds=2,
-               max_recur_limit=60, max_tokens=2048, llm_max_retries=0, openai_reasoning_effort="none",
+               max_recur_limit=60, max_tokens=None, llm_max_retries=0, openai_reasoning_effort=reasoning,
                checkpoint_enabled=True, results_dir=str(out / "results"),
                data_cache_dir=str(out / "cache"), memory_log_path=str(out / "memory.md"))
     # A new per-as-of memory log has no unsettled future decisions or cross-time lessons.

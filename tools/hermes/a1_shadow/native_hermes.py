@@ -1,57 +1,128 @@
-"""Runs inside the sealed Hermes image; native CLI/profile/session ownership remains upstream.
-
-The constructor shim only caps output tokens. Socket and HTTP guards deny all
-non-provider egress; no provider runtime, tools, graph or agent is implemented here.
-"""
+"""Network boundaries for native subscription clients and the pinned Hermes CLI."""
+import importlib
 import ipaddress
 import json
 import os
 import socket
 import sys
-import time
 from pathlib import Path
+from urllib.parse import urlsplit
+
+ROUTES = {
+    "openai-codex": ("chatgpt.com", "/backend-api/codex/responses"),
+    "chatgpt": ("api.openai.com", "/v1/responses"),
+}
+SUPPORT = {
+    "openai-codex": {
+        ("GET", "chatgpt.com", "/backend-api/codex/models"),
+        ("GET", "chatgpt.com", "/backend-api/wham/usage"),
+        ("POST", "auth.openai.com", "/oauth/token"),
+    },
+    "chatgpt": {
+        ("GET", "api.openai.com", "/v1/models"),
+        ("GET", "auth.openai.com", "/.well-known/jwks.json"),
+        ("POST", "auth.openai.com", "/api/accounts/oauth/token"),
+    },
+}
 
 
-def guards(max_requests=None):
+def catalog_rows(entries, offered=None):
+    rows = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        slug = item.get("slug")
+        if not isinstance(slug, str) or (offered is not None and slug not in offered):
+            continue
+        if offered is None and str(item.get("visibility")).lower() in {"hide", "hidden"}:
+            continue
+        levels = item.get("supported_reasoning_levels") or item.get("supported_reasoning_efforts") or []
+        if not isinstance(levels, list):
+            levels = []
+        efforts = [v.get("effort") if isinstance(v, dict) else v for v in levels]
+        rows.append({"id": slug, "name": str(item.get("display_name") or slug),
+                     "efforts": [v for v in efforts if isinstance(v, str)]})
+    return rows
+
+
+def guards(provider, model=None, reasoning=None, before_request=None):
     import httpx
-    original_send = httpx.Client.send
-    original_async_send = httpx.AsyncClient.send
+    import requests
 
-    requests_sent = 0
-    deadline = time.monotonic() + 1800
-    def check(request):
-        nonlocal requests_sent
-        if time.monotonic() >= deadline:
-            raise RuntimeError("A1_BATCH_DEADLINE")
-        if request.url.host != "api.openai.com" or request.url.scheme != "https" or request.url.port not in (None, 443):
+    host, path = ROUTES[provider]
+    support = SUPPORT[provider]
+    state = {"attempts": 0, "status": None, "catalog": []}
+
+    def check(method, url, headers, body):
+        parsed = urlsplit(str(url))
+        if parsed.scheme != "https" or parsed.port not in (None, 443) or parsed.username:
             raise RuntimeError("A1_PROVIDER_EGRESS_DENIED")
-        if request.method != "POST" or request.url.path not in ("/v1/chat/completions", "/v1/responses"):
+        route = (method, parsed.hostname, parsed.path)
+        authorization = headers.get("Authorization", "")
+        if authorization.lower().startswith("bearer sk-"):
+            raise RuntimeError("A1_NON_SUBSCRIPTION_CREDENTIAL")
+        if route in support:
+            return False
+        selected_model = model.get("model") if isinstance(model, dict) else model
+        selected_effort = model.get("reasoning") if isinstance(model, dict) else reasoning
+        if route != ("POST", host, path) or selected_model is None:
             raise RuntimeError("A1_PROVIDER_PATH_DENIED")
-        body = json.loads(request.content)
-        if body.get("model") != os.environ["A1_MODEL"] or len(request.content) > 180000:
-            raise RuntimeError("A1_MODEL_OR_INPUT_BOUND")
-        if body.get("stream"):
-            # Native streaming is allowed; native usage may remain UNKNOWN on interruption.
-            pass
-        cap = body.get("max_completion_tokens", body.get("max_output_tokens", body.get("max_tokens")))
-        if not isinstance(cap, int) or not 0 < cap <= 2048:
-            raise RuntimeError("A1_OUTPUT_BOUND")
-        if max_requests is not None and requests_sent >= max_requests:
-            raise RuntimeError("A1_REQUEST_COUNT_BOUND")
-        requests_sent += 1
+        if state["status"] in (402, 429):
+            raise RuntimeError("A1_SUBSCRIPTION_USAGE_LIMIT")
+        if not authorization.startswith("Bearer "):
+            raise RuntimeError("A1_SUBSCRIPTION_AUTH_REQUIRED")
+        if len(body) > 180000:
+            raise RuntimeError("A1_INPUT_BOUND")
+        payload = json.loads(body)
+        if payload.get("model") != selected_model or payload.get("store") is not False:
+            raise RuntimeError("A1_MODEL_OR_STORAGE")
+        if selected_effort and (payload.get("reasoning") or {}).get("effort") != selected_effort:
+            raise RuntimeError("A1_REASONING_MISMATCH")
+        tools = payload.get("tools") or []
+        if (provider == "openai-codex" and tools) or any(t.get("type") != "function" for t in tools):
+            raise RuntimeError("A1_HOSTED_TOOLS_DENIED")
+        if before_request:
+            before_request()
+        state["attempts"] += 1
+        return True
+
+    sync_send, async_send = httpx.Client.send, httpx.AsyncClient.send
+    requests_send = requests.Session.send
+
+    def httpx_check(request):
+        billable = check(request.method, request.url, request.headers, request.content)
         request.extensions["timeout"] = {"connect": 10, "read": 90, "write": 30, "pool": 10}
+        return billable
 
     def send(client, request, *args, **kwargs):
-        check(request)
-        return original_send(client, request, *args, **kwargs)
+        billable = httpx_check(request)
+        response = sync_send(client, request, *args, **{**kwargs, "follow_redirects": False})
+        if billable:
+            state["status"] = response.status_code
+        return response
 
-    async def async_send(client, request, *args, **kwargs):
-        check(request)
-        return await original_async_send(client, request, *args, **kwargs)
+    async def async_wrapper(client, request, *args, **kwargs):
+        billable = httpx_check(request)
+        response = await async_send(client, request, *args, **{**kwargs, "follow_redirects": False})
+        if billable:
+            state["status"] = response.status_code
+        return response
 
-    httpx.Client.send, httpx.AsyncClient.send = send, async_send
-    allowed = {item[4][0] for item in socket.getaddrinfo("api.openai.com", 443, type=socket.SOCK_STREAM)}
-    if not all(ipaddress.ip_address(ip).is_global for ip in allowed):
+    def request_wrapper(client, request, **kwargs):
+        billable = check(request.method, request.url, request.headers, request.body or b"")
+        response = requests_send(client, request, **{**kwargs, "allow_redirects": False})
+        if billable:
+            state["status"] = response.status_code
+        if request.method == "GET" and urlsplit(request.url).path == "/v1/models" and response.ok:
+            state["catalog"] = response.json().get("models", [])
+        return response
+
+    httpx.Client.send, httpx.AsyncClient.send = send, async_wrapper
+    requests.Session.send = request_wrapper
+    hosts = {host, *(route[1] for route in support)}
+    allowed = {item[4][0] for domain in hosts
+               for item in socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)}
+    if not allowed or not all(ipaddress.ip_address(ip).is_global for ip in allowed):
         raise RuntimeError("A1_PROVIDER_DNS_DENIED")
 
     def audit(event, args):
@@ -60,23 +131,65 @@ def guards(max_requests=None):
             if not isinstance(address, tuple) or address[0] not in allowed or address[1] != 443:
                 raise RuntimeError("A1_SOCKET_DENIED")
     sys.addaudithook(audit)
+    return state
 
 
-if __name__ == "__main__":
+def hermes_main():
     if Path("/opt/hermes/.hermes_build_sha").read_text().strip() != "f97608f178d1ffeca59860195ab7da295f7c8e5f":
         raise RuntimeError("A1_HERMES_PIN")
     sys.path.insert(0, "/opt/hermes")
-    guards(max_requests=1)
-    import cli
-    native_agent = cli.AIAgent
+    from hermes_cli.auth_codex import resolve_codex_runtime_credentials
+
+    # Authenticate only from the mounted Hermes root before any profile is selected.
+    creds = resolve_codex_runtime_credentials(read_only=True)
+    if not creds.get("api_key"):
+        raise RuntimeError("A1_HERMES_NATIVE_SIGN_IN_REQUIRED")
+    if sys.argv[1:] == ["catalog"]:
+        import requests
+        from agent.codex_headers import codex_account_headers
+        from agent.model_metadata import fetch_codex_catalog_entries
+
+        guards("openai-codex")
+        token = resolve_codex_runtime_credentials()["api_key"]
+        headers = {"Authorization": f"Bearer {token}", **codex_account_headers(token)}
+        entries, status = fetch_codex_catalog_entries(lambda url: requests.get(url, headers=headers, timeout=15))
+        if status != 200 or not entries:
+            raise RuntimeError("A1_HERMES_AUTHENTICATED_CATALOG_UNAVAILABLE")
+        print(json.dumps({"catalog": catalog_rows(entries)}))
+        return
+
+    role = sys.argv[2]
+    if sys.argv[1] != "-p" or role not in {"research-scout", "research-critic", "director"}:
+        raise RuntimeError("A1_HERMES_PROFILE_REQUIRED")
+    # The native entry module selects the profile at import time.
+    main = importlib.import_module("hermes_cli.main").main
+    if os.environ["HERMES_HOME"] != f"/opt/data/profiles/{role}":
+        raise RuntimeError("A1_HERMES_PROFILE_MISMATCH")
+
+    def one_request():
+        if observed["attempts"]:
+            raise RuntimeError("A1_REQUEST_COUNT_BOUND")
+
+    observed = guards("openai-codex", os.environ["A1_MODEL"], os.getenv("A1_REASONING"), one_request)
+    runtime = importlib.import_module("run_agent")
+    native_agent = runtime.AIAgent
+
     def bounded_agent(*args, **kwargs):
-        if kwargs.get("enabled_toolsets") != [] or kwargs.get("fallback_model"):
+        if (kwargs.get("enabled_toolsets") != [] or kwargs.get("fallback_model")
+                or kwargs.get("provider") != "openai-codex"):
             raise RuntimeError("A1_NATIVE_TOOL_OR_FALLBACK_SCOPE")
-        kwargs["max_tokens"] = 2048
         agent = native_agent(*args, **kwargs)
         if agent.tools:
             raise RuntimeError("A1_NATIVE_TOOLS_DENIED")
         return agent
-    cli.AIAgent = bounded_agent
-    from hermes_cli.main import main
-    main()
+
+    runtime.AIAgent = bounded_agent
+    try:
+        main()
+    finally:
+        print(json.dumps({"type": "a1_subscription_transport", "attempts": observed["attempts"],
+                          "status": observed["status"]}), flush=True)
+
+
+if __name__ == "__main__":
+    hermes_main()

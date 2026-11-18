@@ -58,15 +58,14 @@ def fixture_main():
     class Client:
         def get_llm(self): return FixtureModel(callbacks=[callback])
 
-    budget = Budget({"max_calls": 80, "max_tokens": 20000000, "max_usd": 100,
-                     "input_usd_per_million": .4, "output_usd_per_million": 1.6})
+    budget = Budget()
     traces = []
     callback = callback_for(budget, traces)
     # An unexpected vendor, identity or settlement network call fails this test physically.
     with patch.object(upstream, "create_tier_client", lambda *_a, **_k: Client()), \
          patch.object(socket.socket, "connect", side_effect=AssertionError("NETWORK_FORBIDDEN")):
         state, rating, calls, _config = native_graph(json.loads(Path(snapshot_file).read_text()), source, output, "FIXTURE", callback)
-    receipt = {"origin": "LABELED_SYNTHETIC_NATIVE_GRAPH", "model_calls": budget.calls,
+    receipt = {"origin": "LABELED_SYNTHETIC_NATIVE_GRAPH", "model_calls": sum(t["event"] == "model_start" for t in traces),
                "nodes": sorted({t["node"] for t in traces if t["event"] == "node"}),
                "tool_calls": calls, "rating_advice_only": rating, "network": "DENIED",
                "not_authority": True, "state": json.loads(json.dumps(state, default=str)), "traces": traces}

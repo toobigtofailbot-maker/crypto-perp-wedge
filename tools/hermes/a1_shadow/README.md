@@ -11,7 +11,7 @@ analyst, bull/bear researchers, research manager, trader, risk debaters and
 portfolio manager. Hermes `director` synthesizes those original reports. The
 independent CPW reader in `tools/research_advisory/a1_consumer.py` verifies the
 versioned artifact and writes a C0/C1/C2 comparison, including critic veto,
-duplicates, missing inputs, expiry, disagreement, costs and latency. Its only
+duplicates, missing inputs, expiry, disagreement, subscription usage and latency. Its only
 positive disposition is `REVIEW_QUEUE_ONLY`; it grants no execution authority.
 
 ## Isolation and pins
@@ -36,13 +36,16 @@ positive disposition is `REVIEW_QUEUE_ONLY`; it grants no execution authority.
 - A1 container labels use project `cpw-edgepath-a1-hermes-shadow-01`. There are
   no services, exposed ports, Compose daemon, Redis volumes, or background
   cycles. Each process is synchronous, disposable, non-root, read-only-root,
-  capability-free, with only external A1 state and one separately supplied
-  read-only A1 model-key file. There is no Docker socket or project runtime mount.
-- `native_hermes.py` runs the native CLI/profile machinery. Its reviewed
-  constructor shim caps native output at 2,048 tokens; its HTTP and socket
-  guards deny destinations other than OpenAI model endpoints, cap request bytes,
-  and deny a second request in a Hermes turn. Graph SDK retries are zero.
-  No alternate agent runtime or generic orchestrator is introduced.
+  capability-free, with only the external A1 Hermes home and the read-only
+  launcher. Native profiles use Hermes's supported root OAuth fallback within
+  this home. TradingAgents owns its separate native OAuth store. There is no
+  Docker socket or project runtime mount.
+- The launcher checks the effective native provider and tool list. Requests are
+  restricted to each provider's native OAuth and subscription endpoints. The
+  TradingAgents subscription client omits output caps because its protocol
+  refuses them. A1 bounds request starts, body size and observed token usage.
+  A single response may cross the token threshold. The runner records the
+  overrun and stops before starting another request.
 
 ## Engineering commands
 
@@ -53,7 +56,7 @@ git clone https://github.com/TauricResearch/TradingAgents.git C:\A1\TradingAgent
 git -C C:\A1\TradingAgents checkout --detach c4544913a14ed3df5f1ed7b9e8483270ce20682a
 uv venv C:\A1\worker --python 3.11.9
 uv pip sync --python C:\A1\worker\Scripts\python.exe --require-hashes tools/hermes/a1_shadow/requirements.lock
-python -m tools.hermes.a1_shadow.profiles --home C:\A1\home --output C:\A1\profiles-proof --model gpt-5.4-mini-2026-03-17
+python -m tools.hermes.a1_shadow.profiles --home C:\A1\home --output C:\A1\profiles-proof --model auto
 python -m tools.hermes.a1_shadow.snapshots --config C:\A1\batch.json --output C:\A1\snapshots
 ```
 
@@ -72,42 +75,47 @@ that all later observed metadata was available at the historical cutoff. Mark,
 OI, book, news, strategy eligibility and confidence remain UNKNOWN. This is not
 a protected historical-data read or scientific study.
 
-## Provider gate
+## Native account sign-in
 
-No credentials or spending permission are included. `run` without `--grant` and
-`--auth` writes `BLOCKED_PROVIDER_ONLY`, returns 2, and performs zero model calls.
-Only after Karl's explicit approval, put the separate A1 OpenAI project key in an
-external owner-controlled file. Do not copy another Hermes auth store or use a
-ChatGPT entitlement. The only credential recipients are the isolated A1 worker
-and the three named native A1 profiles during their bounded processes. No key is
-copied into profile state, Git, output or evidence ZIP.
+Sign in as the owner through both native flows. Use a fresh, dedicated Hermes
+home created by the profile command above and a separate TradingAgents account
+directory. Execute these commands from a standalone PowerShell terminal:
 
-The external approved grant must match the exact model and entire symbol/as-of
-batch. Fields: `schema: cpw_a1_owner_provider_grant_v1`, `approved_by: Karl`,
-`approval_reference` (the actual owner decision), `provider: openai`, `model`,
-`symbols`, `as_of`, `max_calls`, `max_tokens`, `max_usd`,
-`input_usd_per_million`, `output_usd_per_million`, and UTC `expires_utc`.
-An example is deliberately not supplied as an approval artifact.
+```powershell
+docker run --rm --init -it --read-only --cap-drop=ALL --user 10000:10000 --tmpfs /tmp:size=64m,mode=1777 --env HOME=/tmp --env HERMES_HOME=/opt/data --mount type=bind,src=C:\A1\home,dst=/opt/data --entrypoint /opt/hermes/bin/hermes cpw-extreme-hermes:wp-extreme-hermes-01 auth add openai-codex --type oauth --no-browser
+$env:USERPROFILE = 'C:\A1\tradingagents-account'
+New-Item -ItemType Directory -Force -Path $env:USERPROFILE | Out-Null
+Push-Location C:\A1\TradingAgents
+try { & C:\A1\worker\Scripts\python.exe -m cli.main login chatgpt }
+finally { Pop-Location }
+```
 
-Proposed envelope: `gpt-5.4-mini-2026-03-17`, at most 160 requests, 30 million
-conservatively reserved tokens, USD 25, concurrency 1, 2,048 output tokens per
-request, 180 seconds per Hermes turn. Reserve 180,000 input UTF-8 bytes as a
-conservative token upper bound before each call; the actual request is separately
-byte-limited. Native graph model events are retained; unavailable billing is null,
-never zero. The host stops on a failed profile, unavailable graph or exhausted
-reservation; there is no automatic retry or next batch.
+The module invocation is the pinned `tradingagents login chatgpt` entry point.
+The first application manages its own Hermes OAuth state. The second writes to
+its own application directory under the dedicated USERPROFILE. Leave both
+stores in place. Native sign-in codes and callback URLs stay in the interactive
+flows. Omit both account directories from evidence archives.
+
+Invoke A1 from the CPW worktree. The owner correction authorizes this bounded
+subscription run. Missing sessions produce `OWNER_NATIVE_SIGN_IN_REQUIRED`.
+The runner queries both authenticated model catalogs, prefers the observed
+GPT-6.2 Sol ID for each provider that offers it, and sends low or Light
+reasoning only when the provider advertises that value. Otherwise it leaves
+reasoning at the provider's default. The selected models and settings are
+recorded. An empty account catalog stops the batch before inference.
 
 ```powershell
 & C:\A1\worker\Scripts\python.exe -m tools.hermes.a1_shadow.run `
   --batch C:\A1\batch.json --snapshots C:\A1\snapshots --source C:\A1\TradingAgents `
-  --home C:\A1\home --output C:\A1\one-run --model gpt-5.4-mini-2026-03-17 `
-  --grant C:\A1\owner-grant.json --auth C:\A1-private\openai-key.txt
+  --home C:\A1\home --tradingagents-account C:\A1\tradingagents-account --output C:\A1\one-run
 ```
 
-The complete flow requires actual authenticated model reports before A1 can be
-accepted. Synthetic tests never satisfy that requirement. Model failures retain
-sanitized HOLD and partial evidence. Native raw events are inspected for secrets
-before publication; do not archive the home or key file.
+The runner starts at most 160 subscription requests, one at a time, with a
+30-minute request-start deadline and a 180-second timeout per Hermes turn.
+It records native token counts where available, marks missing measurements, and
+stops after a provider usage-limit response or after observing 2 million tokens.
+There is no retry cycle. A failure preserves sanitized HOLD and partial evidence.
+Authentic model reports remain mandatory for acceptance.
 
 ## Replay and tests
 
@@ -138,5 +146,5 @@ synthetic LLM responses and socket access denied. It produces original native
 state and checkpoint-namespace receipts. Separate contract and physical transport
 tests cover identity, TTL, changed hashes, time contamination, secret text,
 injection, private/order URLs, budgets, failed roles, unavailable graph,
-unsupported symbols, duplicates, dissent and missing grant. Adjacent Hermes
+unsupported symbols, duplicates, dissent and missing native sign-in. Adjacent Hermes
 deployment/turn/receipt/coordinator suites protect existing boundaries.

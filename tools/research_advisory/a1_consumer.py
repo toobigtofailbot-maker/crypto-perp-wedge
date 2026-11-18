@@ -26,7 +26,7 @@ def consume(packet, snapshot, *, repo_sha, admitted, clock, prior=(), host_obser
               "duplicate": False, "predictive_score": None, "evaluation_utc": clock}
     result["synthetic"] = snapshot.get("synthetic", "UNKNOWN") if isinstance(snapshot, dict) else "UNKNOWN"
     try:
-        closed(packet, "schema not_authority repo_sha upstream_sha snapshot_sha256 symbol as_of cutoff expires_utc timeframe venue contract_epoch reports receipts graph history_refs costs latency_seconds strategy_eligibility confidence content_sha256")
+        closed(packet, "schema not_authority repo_sha upstream_sha snapshot_sha256 symbol as_of cutoff expires_utc timeframe venue contract_epoch reports receipts graph history_refs subscription_usage latency_seconds strategy_eligibility confidence content_sha256")
         require(packet["schema"] == "cpw_a1_advisory_v1" and packet["not_authority"] is True, "AUTHORITY")
         unsigned = {k: v for k, v in packet.items() if k != "content_sha256"}
         require(digest(unsigned) == packet["content_sha256"], "PACKET_HASH")
@@ -60,18 +60,20 @@ def consume(packet, snapshot, *, repo_sha, admitted, clock, prior=(), host_obser
         if not snapshot["synthetic"]:
             require(host_observed_packet_sha256 == packet["content_sha256"], "HOST_OBSERVATION_ANCHOR_REQUIRED")
             require(graph["origin"] == "NATIVE_AUTHENTICATED" and all(
-                r["origin"] == "HOST_OBSERVED_NATIVE_HERMES" for r in packet["receipts"].values()), "MOCK_AS_REAL")
-        costs = packet["costs"]
-        closed(costs, "reserved_usd measured_usd token_usage budget_usd")
-        require(0 <= costs["reserved_usd"] <= costs["budget_usd"] and
-                (costs["measured_usd"] is None or 0 <= costs["measured_usd"] <= costs["budget_usd"]), "BUDGET_EXCEEDED")
+                r["origin"] == "HOST_OBSERVED_NATIVE_HERMES" and r["provider"] == "openai-codex"
+                for r in packet["receipts"].values()), "MOCK_AS_REAL")
+        usage = packet["subscription_usage"]
+        closed(usage, "requests_reserved max_requests observed_tokens max_observed_tokens token_usage complete")
+        require(0 <= usage["requests_reserved"] <= usage["max_requests"] <= 160
+                and 0 <= usage["observed_tokens"] <= usage["max_observed_tokens"] <= 2_000_000,
+                "SUBSCRIPTION_BUDGET_EXCEEDED")
         require(isinstance(packet["latency_seconds"], (int, float)) and packet["latency_seconds"] >= 0, "LATENCY")
         safe_text(str(packet["reports"]))
         result["C1"] = packet["reports"]["research-scout"]["action"]
         result["C2"] = packet["reports"]["director"]["action"]
         result["disagreement"] = len({r["action"] for r in packet["reports"].values()}) > 1
         result["duplicate"] = packet["snapshot_sha256"] in prior
-        result["costs"] = costs
+        result["subscription_usage"] = usage
         result["latency_seconds"] = packet["latency_seconds"]
         # Dissent changes the independent consumer decision, even when the director recommends research.
         if result["duplicate"]:

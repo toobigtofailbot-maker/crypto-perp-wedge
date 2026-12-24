@@ -63,6 +63,12 @@ DISPATCH_AUTHORIZATION_AUDIT_PATH = (
 )
 DISPATCH_AUTHORIZATION_REGRESSION_TEST_PATH = "tests/test_dispatch_authorization.py"
 PROJECT_STATUS_PATH = "docs/project_status.md"
+A2_SETTLEMENT_FUNDING_RULE_V1 = (
+    "CPW-EDGEPATH-A2-M1-ETH-FIRST-REAL-SCIENCE-01",
+    "research-schema",
+    "lib/backtest.py",
+    "source-bound M1 exchange-settlement-mark funding engineering",
+)
 
 
 @dataclass(frozen=True)
@@ -227,6 +233,11 @@ def _authorized_path_scope_rejection(
     normalized_scope = scope.strip().lower()
     if not normalized_scope:
         return "authorized scope is empty"
+
+    # This owner-approved funding delta shares the invocation with its paired M1 schema.
+    package, exact_scope, exact_path, _purpose = A2_SETTLEMENT_FUNDING_RULE_V1
+    if path == exact_path and scope == exact_scope and authorized_package == package:
+        return None
 
     if normalized_scope == "cpw-laneb-multisymbol-native-portfolio-01":
         if (scope != "cpw-laneb-multisymbol-native-portfolio-01"

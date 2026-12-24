@@ -1549,6 +1549,69 @@ NATIVE_SCOPE = "cpw-nautilus-native-first-01"
 NATIVE_PACKAGE = "CPW-NAUTILUS-NATIVE-FIRST-01"
 NATIVE_PATHS = ("src/runtime/paper_trader.py", "src/execution/nautilus_native_backend.py")
 
+A2_PACKAGE = "CPW-EDGEPATH-A2-M1-ETH-FIRST-REAL-SCIENCE-01"
+
+
+def test_a2_settlement_funding_recognition_preserves_paired_schema_scope(tmp_path, capsys):
+    repo = _repo(tmp_path)
+    paths = ["lib/backtest.py", "research/schemas/result_population.schema.json"]
+    for path in paths:
+        _write(repo / path, "# changed\n")
+    args = ["--repo-root", str(repo), "--json", "--check-forbidden",
+            "--authorized-package", A2_PACKAGE, "--authorized-scope", "research-schema"]
+    for path in paths:
+        args += ["--authorized-path", path]
+    code, stdout, _ = _run(args, capsys)
+    payload = json.loads(stdout)
+    assert code == 0
+    assert payload["forbidden_matches"] == []
+    assert [item["path"] for item in payload["authorized_path_writes"]["authorized"]] == paths
+    assert helper.A2_SETTLEMENT_FUNDING_RULE_V1 == (
+        A2_PACKAGE, "research-schema", "lib/backtest.py",
+        "source-bound M1 exchange-settlement-mark funding engineering",
+    )
+
+
+@pytest.mark.parametrize("package,scope,approved", [
+    ("OTHER-WP", "research-schema", "lib/backtest.py"),
+    (A2_PACKAGE.lower(), "research-schema", "lib/backtest.py"),
+    (A2_PACKAGE, "schema", "lib/backtest.py"),
+    (A2_PACKAGE, "RESEARCH-SCHEMA", "lib/backtest.py"),
+    (A2_PACKAGE, " research-schema ", "lib/backtest.py"),
+    (A2_PACKAGE, "research-schema", "lib/other.py"),
+    (A2_PACKAGE, "research-schema", "lib/"),
+    (A2_PACKAGE, "research-schema", "lib/*"),
+    (None, None, None),
+])
+def test_a2_settlement_funding_scope_denies_other_authority(tmp_path, capsys, package, scope, approved):
+    repo = _repo(tmp_path)
+    _write(repo / "lib/backtest.py", "# changed\n")
+    if approved == "lib/other.py":
+        _write(repo / approved, "# changed\n")
+    args = ["--repo-root", str(repo), "--json", "--check-forbidden"]
+    if package:
+        args += ["--authorized-package", package, "--authorized-scope", scope, "--authorized-path", approved]
+    code, stdout, _ = _run(args, capsys)
+    payload = json.loads(stdout)
+    assert code == 1
+    assert payload["authorized_path_writes"]["authorized"] == []
+    assert {"path": "lib/backtest.py", "prefix": "lib/"} in payload["forbidden_matches"]
+
+
+def test_a2_settlement_funding_grant_never_exempts_another_lib_file(tmp_path, capsys):
+    repo = _repo(tmp_path)
+    for path in ["lib/backtest.py", "lib/other.py"]:
+        _write(repo / path, "# changed\n")
+    code, stdout, _ = _run([
+        "--repo-root", str(repo), "--json", "--check-forbidden",
+        "--authorized-package", A2_PACKAGE, "--authorized-scope", "research-schema",
+        "--authorized-path", "lib/backtest.py", "--authorized-path", "lib/other.py",
+    ], capsys)
+    payload = json.loads(stdout)
+    assert code == 1
+    assert payload["forbidden_matches"] == [{"path": "lib/other.py", "prefix": "lib/"}]
+    assert [item["path"] for item in payload["authorized_path_writes"]["authorized"]] == ["lib/backtest.py"]
+
 
 def test_native_scope_authorizes_only_its_two_exact_paths(tmp_path, capsys):
     repo = _repo(tmp_path)

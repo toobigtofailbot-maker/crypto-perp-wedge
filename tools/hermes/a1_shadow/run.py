@@ -75,12 +75,13 @@ class Budget:
 
 
 def choose_model(catalog):
-    """Select an account-offered GPT model and its advertised reasoning effort."""
-    offered = [row for row in catalog if row["id"].startswith("gpt-")]
-    require(offered, "NO_SUBSCRIPTION_MODEL")
-    chosen = next((row for row in offered if row["id"] == "gpt-6.2-sol"
-                   or "gpt-6.2 sol" in row["name"].lower()), offered[0])
+    """Require the exact account-listed model and explicit low or Light support."""
+    matches = [row for row in catalog if row["id"] == "gpt-6.2-sol"
+               or row["name"].strip().casefold() == "gpt-6.2 sol"]
+    require(len(matches) == 1, "SOL_MODEL_DECISION_REQUIRED")
+    chosen = matches[0]
     effort = next((value for value in ("low", "light") if value in chosen["efforts"]), None)
+    require(effort is not None, "SOL_REASONING_DECISION_REQUIRED")
     return chosen["id"], effort
 
 
@@ -244,6 +245,7 @@ def main():
         transport = guards("chatgpt", selection, before_request=budget.reserve)
         offered = {slug for _, slug in chatgpt_auth.list_models()}
         t_catalog = catalog_rows(transport["catalog"], offered)
+        write_json(out / "authenticated-catalogs.json", {"hermes": h_catalog, "tradingagents": t_catalog})
         h_model, h_effort = choose_model(h_catalog)
         t_model, t_effort = choose_model(t_catalog)
         selection.update(model=t_model, reasoning=t_effort)

@@ -98,11 +98,9 @@ flows. Omit both account directories from evidence archives.
 
 Invoke A1 from the CPW worktree. The owner correction authorizes this bounded
 subscription run. Missing sessions produce `OWNER_NATIVE_SIGN_IN_REQUIRED`.
-The runner queries both authenticated model catalogs, prefers the observed
-GPT-6.2 Sol ID for each provider that offers it, and sends low or Light
-reasoning only when the provider advertises that value. Otherwise it leaves
-reasoning at the provider's default. The selected models and settings are
-recorded. An empty account catalog stops the batch before inference.
+The runner records both authenticated catalogs before selecting GPT-6.2 Sol
+with low or Light reasoning. If either provider lacks this combination, the
+batch stops before inference for an owner decision.
 
 ```powershell
 & C:\A1\worker\Scripts\python.exe -m tools.hermes.a1_shadow.run `

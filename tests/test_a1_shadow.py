@@ -162,8 +162,11 @@ def test_catalog_preference_and_confirmed_reasoning_only():
     sol = {"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "efforts": ["low"]}
     other = {"id": "gpt-example", "name": "GPT Example", "efforts": []}
     assert choose_model([other, sol]) == ("gpt-6.2-sol", "low")
-    assert choose_model([other]) == ("gpt-example", None)
-    with pytest.raises(Rejected, match="NO_SUBSCRIPTION_MODEL"):
+    with pytest.raises(Rejected, match="SOL_MODEL_DECISION_REQUIRED"):
+        choose_model([other])
+    with pytest.raises(Rejected, match="SOL_REASONING_DECISION_REQUIRED"):
+        choose_model([{**sol, "efforts": ["high"]}])
+    with pytest.raises(Rejected, match="SOL_MODEL_DECISION_REQUIRED"):
         choose_model([])
 
 

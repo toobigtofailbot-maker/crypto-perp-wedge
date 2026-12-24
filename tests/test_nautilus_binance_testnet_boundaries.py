@@ -2,6 +2,7 @@
 import asyncio
 from decimal import Decimal as D
 import time
+import json
 
 import pytest
 
@@ -36,6 +37,16 @@ def test_decimal_reference_admission_and_negative_limits():
                         reference=("60000", now), **LIMITS)
             plan = b1.plan_order(instrument, tick, "0", "0.010", **args)
             assert plan == dict(side="BUY", quantity=D("0.010"), reduce_only=False, notional=D("600"))
+            # Generate exact lot quantities and assert cap monotonicity around the boundary.
+            for lots in range(2, 16):
+                quantity = D(lots) / 1000
+                boundary = quantity * D("60000")
+                admitted = b1.plan_order(instrument, tick, "0", quantity, **{
+                    **args, "order_cap": str(boundary)})
+                assert admitted["quantity"] == quantity
+                with pytest.raises(ValueError, match="order cap"):
+                    b1.plan_order(instrument, tick, "0", quantity, **{
+                        **args, "order_cap": str(boundary-D("0.01"))})
             for change, reason in [({"order_cap": "599.99"}, "order cap"),
                 ({"gross_cap": "599.99"}, "gross cap"), ({"net_cap": "599.99"}, "net cap"),
                 ({"free_balance": "600"}, "free balance"), ({"reference": None}, "reference"),
@@ -146,4 +157,149 @@ def test_native_two_cycles_long_flat_short_flat():
             fills=[e for e in result["order_events"] if e["type"]=="OrderFilled"]
             assert sum(D(e["commission"].split()[0]) for e in fills)==D("0.96")
             receipt("long-flat-short-flat",result)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("field,value", [("l", "0.006"), ("n", "0.19"), ("L", "60001.00"),
+                                        ("N", "BTC"), ("m", False)])
+def test_conflicting_duplicate_fill_freezes_without_second_effect(field, value):
+    async def run():
+        async with offline_session(CONFIG) as state:
+            order = await submit(state, "BTCUSDT", "0.010")
+            update(state, order)
+            await drain()
+            raw = update(state, order, kind="TRADE", status="PARTIALLY_FILLED", last="0.005",
+                         cumulative="0.005", trade=42, commission="0.12", maker=True)
+            await drain()
+            before = b1.observations(state.node)
+            message = json.loads(raw)
+            message["o"][field] = value
+            state.transport.socket.handler(json.dumps(message).encode())
+            await drain()
+            assert state.transport.uncertain_event
+            assert b1.observations(state.node) == before
+            with pytest.raises(ValueError, match="trust unavailable"):
+                submit_offline(state, {}, {}, now_ns=time.time_ns(), limits=LIMITS, reference=None)
+            receipt("duplicate-conflict-" + field, before)
+    asyncio.run(run())
+
+
+def test_two_symbol_snapshot_distinguishes_complete_missing_and_unknown_history():
+    async def run():
+        async with offline_session(CONFIG) as state:
+            mass = await state.client.generate_mass_status(lookback_mins=None)
+            complete = b1.inspect_native_snapshot(state, mass, now_ns=time.time_ns())
+            assert complete["complete_for_observation"]
+            assert len(complete["configured_instruments"]) == 2
+            assert not complete["resume"] and not complete["new_orders"]
+            order = await submit(state, "ETHUSDT", "0.10", side="SELL")
+            update(state, order, venue_id=102, price="3000")
+            await drain()
+            update(state, order, kind="TRADE", status="FILLED", last="0.100", cumulative="0.100",
+                   venue_id=102, price="3000", trade=55, commission="0.12")
+            await drain()
+            missing = b1.inspect_native_snapshot(state, mass, now_ns=time.time_ns())
+            assert set(missing["reasons"]) >= {"FILL_LINEAGE_MISMATCH", "POSITION_SET_MISMATCH"}
+            failed = b1.inspect_native_snapshot(state, None, now_ns=time.time_ns())
+            assert "MISSING_OR_FAILED_NATIVE_REPORT" in failed["reasons"]
+            stale = b1.inspect_native_snapshot(state, mass, now_ns=time.time_ns() + 6_000_000_000)
+            assert "STALE_ACCOUNT" in stale["reasons"] and "STALE_MASS_STATUS" in stale["reasons"]
+            receipt("native-snapshot-trust", dict(complete=complete, missing=missing, failed=failed, stale=stale))
+    asyncio.run(run())
+
+
+def test_uncertain_submission_never_retries():
+    async def run():
+        async with offline_session(CONFIG) as state:
+            state.transport.uncertain_submit = True
+            with pytest.raises(TimeoutError, match="ACK lost"):
+                await submit(state, "BTCUSDT", "0.010")
+            assert state.transport.uncertain_event
+            with pytest.raises(ValueError, match="trust unavailable"):
+                submit_offline(state, {}, {}, now_ns=time.time_ns(), limits=LIMITS, reference=None)
+            assert sum(r["method"] == "POST" and r["route"] == "order" for r in state.transport.requests) == 1
+    asyncio.run(run())
+
+
+def test_native_two_symbol_rest_reports_detect_duplicate_ids_and_fee_change():
+    async def run():
+        async with offline_session(CONFIG) as state:
+            responses = state.transport.fixture["responses"]
+            for index, (symbol, quantity, price, commission) in enumerate([
+                    ("BTCUSDT", "0.010", "60000", "0.24"), ("ETHUSDT", "0.100", "3000", "0.12")]):
+                order = await submit(state, symbol, quantity)
+                update(state, order, venue_id=101+index, price=price)
+                await drain()
+                update(state, order, kind="TRADE", status="FILLED", last=quantity, cumulative=quantity,
+                       venue_id=101+index, trade=501+index, price=price, commission=commission)
+                await drain()
+                now_ms = time.time_ns() // 1_000_000
+                responses["allOrders"].append({**state.transport.fixture["order_response"],
+                    "symbol": symbol, "orderId": 101+index, "clientOrderId": str(order.client_order_id),
+                    "type": "MARKET", "origQty": quantity, "executedQty": quantity, "status": "FILLED",
+                    "avgPrice": price, "price": "0", "time": now_ms, "updateTime": now_ms})
+                responses["userTrades"].append({**state.transport.fixture["trade_template"],
+                    "symbol": symbol, "id": 501+index, "orderId": 101+index, "time": now_ms,
+                    "commission": commission, "price": price, "qty": quantity,
+                    "quoteQty": str(D(quantity)*D(price)), "maker": False})
+                responses["positionRisk"].append({**state.transport.fixture["position_template"],
+                    "symbol": symbol, "positionAmt": quantity, "entryPrice": price, "markPrice": price,
+                    "updateTime": now_ms})
+            mass = await state.client.generate_mass_status(lookback_mins=None)
+            result = b1.inspect_native_snapshot(state, mass, now_ns=time.time_ns())
+            receipt("rest-debug", dict(result=result, mass=mass.to_dict(), requests=state.transport.requests))
+            # Pinned native active-symbol collection includes both PERP cache symbols
+            # and plain venue symbols, issuing each normalized trade query twice.
+            assert result["reasons"] == ["DUPLICATE_VENUE_TRADE_ID"], result
+            assert result["counts"] == {"accounts": 1, "orders": 2, "fills": 4, "positions": 2}
+            before = b1.observations(state.node)
+            responses["userTrades"][0]["commission"] = "0.25"
+            changed = await state.client.generate_mass_status(lookback_mins=None)
+            negative = b1.inspect_native_snapshot(state, changed, now_ns=time.time_ns())
+            assert "FILL_ECONOMICS_MISMATCH" in negative["reasons"]
+            assert b1.observations(state.node) == before
+            with pytest.raises(ValueError, match="trust unavailable"):
+                submit_offline(state, {}, {}, now_ns=time.time_ns(), limits=LIMITS, reference=None)
+            responses["positionRisk"][0]["positionAmt"] = "0.020"
+            wrong_position = await state.client.generate_mass_status(lookback_mins=None)
+            position_negative = b1.inspect_native_snapshot(state, wrong_position, now_ns=time.time_ns())
+            assert "POSITION_REPORT_MISMATCH" in position_negative["reasons"]
+            receipt("two-symbol-rest-reconciliation", dict(duplicate_refusal=result, fee_refusal=negative,
+                    position_refusal=position_negative, mass=mass.to_dict(), decision=b1.HOLD))
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["late_fill", "external_order", "stale_account", "budget"])
+def test_adverse_history_and_account_boundaries(case):
+    async def run():
+        async with offline_session(CONFIG) as state:
+            if case in {"late_fill", "external_order"}:
+                order = await submit(state, "BTCUSDT", "0.010")
+                ack = update(state, order)
+                await drain()
+                if case == "late_fill":
+                    update(state, order, kind="CANCELED", status="CANCELED")
+                    await drain()
+                    update(state, order, kind="TRADE", status="FILLED", last="0.010", cumulative="0.010",
+                           trade=64, commission="0.24")
+                else:
+                    raw = json.loads(ack)
+                    raw["o"]["c"] = "B1-UNKNOWN-OFFLINE"
+                    raw["o"]["i"] = 999
+                    state.transport.socket.handler(json.dumps(raw).encode())
+                await drain()
+                assert state.transport.uncertain_event
+                with pytest.raises(ValueError, match="trust unavailable"):
+                    submit_offline(state, {}, {}, now_ns=time.time_ns(), limits=LIMITS, reference=None)
+            else:
+                now = time.time_ns() + (6_000_000_000 if case == "stale_account" else 0)
+                quotes = {str(i.id): quote(i, now, "60000" if i.base_currency.code == "BTC" else "3000")
+                          for i in state.client._instrument_provider.list_all()}
+                intent = dict(request_id="budget-case", instrument_id="BTCUSDT-PERP.BINANCE", target_qty="0.010")
+                before = len(state.transport.requests)
+                with pytest.raises(ValueError, match="account snapshot stale" if case == "stale_account" else "cumulative order cap"):
+                    submit_offline(state, intent, quotes, now_ns=now, limits=LIMITS, reference=("60000", now),
+                                   budget=dict(max_orders=1, cumulative_cap="599.99"))
+                assert len(state.transport.requests) == before
+            receipt("adverse-" + case, b1.observations(state.node))
     asyncio.run(run())

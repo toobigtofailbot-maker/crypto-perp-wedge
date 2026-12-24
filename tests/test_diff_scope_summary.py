@@ -1587,6 +1587,40 @@ def test_native_scope_keeps_wrong_or_unlisted_authority_forbidden(tmp_path, caps
 P1_SCOPE = "cpw-laneb-multisymbol-native-portfolio-01"
 P1_PACKAGE = "CPW-LANEB-MULTISYMBOL-NATIVE-PORTFOLIO-01"
 
+B1_PACKAGE = "WP-LANEB-B1-NATIVE-BINANCE-USDM-TESTNET"
+B1_SCOPE = "wp-laneb-b1-native-binance-usdm-testnet"
+B1_PATH = "src/execution/nautilus_binance_testnet.py"
+
+
+@pytest.mark.parametrize("package,scope,paths,extra,expected", [
+    (B1_PACKAGE, B1_SCOPE, [B1_PATH], [], 0),
+    (P1_PACKAGE, B1_SCOPE, [B1_PATH], [], 1),
+    (B1_PACKAGE, P1_SCOPE, [B1_PATH], [], 1),
+    (B1_PACKAGE, B1_SCOPE.upper(), [B1_PATH], [], 1),
+    (B1_PACKAGE, B1_SCOPE, [B1_PATH, B1_PATH], [], 1),
+    (B1_PACKAGE, B1_SCOPE, ["./" + B1_PATH], [], 1),
+    (B1_PACKAGE, B1_SCOPE, ["src/*"], [], 1),
+    (B1_PACKAGE, B1_SCOPE, [B1_PATH], ["src/runtime/paper_trader.py"], 1),
+    (B1_PACKAGE, B1_SCOPE, [B1_PATH, "src/execution/nautilus_recovery_hold_guard.py"], [], 1),
+    (B1_PACKAGE, B1_SCOPE, ["src/risk/limits.py"], [], 1),
+    (B1_PACKAGE, B1_SCOPE, ["src/oms/engine.py"], [], 1),
+    (B1_PACKAGE, B1_SCOPE, ["src/research/m1_source.py"], [], 1),
+    (B1_PACKAGE, B1_SCOPE, ["src/execution/unknown.py"], [], 1),
+])
+def test_b1_scope_exact_authority(tmp_path, capsys, package, scope, paths, extra, expected):
+    repo = _repo(tmp_path)
+    for path in {B1_PATH, *extra, *(p for p in paths if "*" not in p)}:
+        _write(repo / path, "# scoped fixture\n")
+    args = ["--repo-root", str(repo), "--json", "--check-forbidden", "--authorized-package", package,
+            "--authorized-scope", scope]
+    for path in paths:
+        args.extend(["--authorized-path", path])
+    exit_code, stdout, _ = _run(args, capsys)
+    assert exit_code == expected
+    if expected == 0:
+        assert json.loads(stdout)["authorized_path_writes"]["authorized"] == [
+            {"path": B1_PATH, "status": "authorized", "scope": B1_SCOPE}]
+
 
 @pytest.mark.parametrize("package,scope,path,expected", [
     (P1_PACKAGE, P1_SCOPE, "src/runtime/paper_trader.py", 0),

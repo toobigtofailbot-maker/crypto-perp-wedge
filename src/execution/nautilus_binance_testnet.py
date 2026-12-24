@@ -121,6 +121,12 @@ def plan_order(instrument, quote, current, target, *, now_ns, free_balance, expo
     require(qty % step == 0 and instrument.min_quantity.as_decimal() <= qty <=
             instrument.max_quantity.as_decimal(), "quantity filter")
     filters = {f["filterType"]: f for f in instrument.info["filters"]}
+    require(instrument.info["status"] == "TRADING" and instrument.info["contractType"] == "PERPETUAL"
+            and instrument.info["quoteAsset"] == instrument.info["marginAsset"] == "USDT",
+            "ineligible USD-M instrument")
+    price_filter = filters["PRICE_FILTER"]
+    require(decimal(price_filter["minPrice"]) <= bid <= ask <= decimal(price_filter["maxPrice"]),
+            "venue price bounds")
     market = filters["MARKET_LOT_SIZE"]
     mstep = decimal(market["stepSize"])
     require((mstep == 0 or qty % mstep == 0) and decimal(market["minQty"]) <= qty <=
@@ -214,6 +220,84 @@ def reconciliation_hold(*, complete=False, one_way=False, fresh=False, known_his
             "snapshot_observable": all((complete, one_way, fresh, known_history))}
 
 
+def inspect_native_snapshot(state, mass, *, now_ns):
+    """Compare native venue reports with native cache without granting order authority."""
+    cache = state.node.kernel.cache
+    reasons = []
+    if mass is None or state.transport.query_failed:
+        reasons.append("MISSING_OR_FAILED_NATIVE_REPORT")
+    if state.client._is_dual_side_position is not False:
+        reasons.append("ONE_WAY_UNVERIFIED")
+    if state.transport.uncertain_event:
+        reasons.append("AMBIGUOUS_EVENT_HISTORY")
+    ids = {i.id for i in state.client._instrument_provider.list_all()}
+    accounts = cache.accounts()
+    if len(accounts) != 1:
+        reasons.append("ACCOUNT_MISSING_OR_AMBIGUOUS")
+    else:
+        event = accounts[0].last_event
+        if not (0 < event.ts_event <= now_ns and now_ns - event.ts_event <= 5_000_000_000):
+            reasons.append("STALE_ACCOUNT")
+        info = event.info
+        required = {"available_balance", "total_wallet_balance", "total_initial_margin", "total_maint_margin"}
+        if not required <= set(info):
+            reasons.append("MARGIN_SOURCE_UNAVAILABLE")
+        else:
+            values = {key: decimal(info[key]) for key in required}
+            if min(values.values()) < 0 or values["available_balance"] > values["total_wallet_balance"]:
+                reasons.append("ACCOUNT_MARGIN_CONTRADICTION")
+    orders, fills, positions = [], [], []
+    if mass is not None:
+        if len(accounts) == 1 and mass.account_id != accounts[0].id:
+            reasons.append("ACCOUNT_ID_MISMATCH")
+        if not (0 < mass.ts_init <= now_ns and now_ns - mass.ts_init <= 5_000_000_000):
+            reasons.append("STALE_MASS_STATUS")
+        orders = list(mass.order_reports.values())
+        fills = [row for rows in mass.fill_reports.values() for row in rows]
+        positions = [row for rows in mass.position_reports.values() for row in rows]
+        reported_ids = set()
+        for row in orders:
+            if row.instrument_id not in ids:
+                reasons.append("UNKNOWN_ORDER_INSTRUMENT")
+            order = cache.order(row.client_order_id) if row.client_order_id is not None else None
+            if order is None or order.strategy_id != state.strategy.id:
+                reasons.append("EXTERNAL_OR_UNKNOWN_ORDER")
+            elif (row.venue_order_id != order.venue_order_id or row.order_status != order.status
+                  or row.filled_qty != order.filled_qty):
+                reasons.append("ORDER_REPORT_MISMATCH")
+            reported_ids.add(row.client_order_id)
+        if any(o.client_order_id not in reported_ids for o in cache.orders_open() + cache.orders_inflight()):
+            reasons.append("PENDING_ORDER_REPORT_MISSING")
+        venue_trades = {(row.venue_order_id, row.trade_id) for row in fills}
+        native_fills = [e for o in cache.orders() for e in o.events if type(e).__name__ == "OrderFilled"]
+        if len(venue_trades) != len(fills):
+            reasons.append("DUPLICATE_VENUE_TRADE_ID")
+        if venue_trades != {(e.venue_order_id, e.trade_id) for e in native_fills}:
+            reasons.append("FILL_LINEAGE_MISMATCH")
+        for row in fills:
+            match = next((e for e in native_fills if e.trade_id == row.trade_id
+                          and e.venue_order_id == row.venue_order_id), None)
+            if match is not None and (match.last_qty != row.last_qty or match.last_px != row.last_px
+                                      or match.commission != row.commission):
+                reasons.append("FILL_ECONOMICS_MISMATCH")
+        venue_positions = {row.instrument_id: row for row in positions}
+        native_positions = {p.instrument_id: p for p in cache.positions_open()}
+        if set(venue_positions) != set(native_positions):
+            reasons.append("POSITION_SET_MISMATCH")
+        for identifier, row in venue_positions.items():
+            native = native_positions.get(identifier)
+            if identifier not in ids or (native is not None and (
+                    row.quantity != native.quantity or row.position_side.name != native.side.name)):
+                reasons.append("POSITION_REPORT_MISMATCH")
+    if reasons:
+        state.transport.uncertain_event = True
+    return {"classification": "TEST_ONLY_DEMO_TRANSPORT_INJECTED", "decision": HOLD,
+            "complete_for_observation": not reasons, "reasons": sorted(set(reasons)),
+            "configured_instruments": sorted(str(i) for i in ids),
+            "counts": {"accounts": len(accounts), "orders": len(orders), "fills": len(fills),
+                       "positions": len(positions)}, "resume": False, "new_orders": False}
+
+
 def observations(node):
     """Read native state; never recompute an authoritative PnL or cash ledger."""
     cache = node.kernel.cache
@@ -223,12 +307,13 @@ def observations(node):
         raw = type(event).to_dict(event)
         return {"source": "TESTNET_SIMULATED", "ts_event": event.ts_event,
                 "balances": raw["balances"], "margins": raw["margins"],
+                "leverages": {str(key): str(value) for key, value in account.leverages().items()},
                 "wallet": {key: event.info[key] for key in (
                     "total_wallet_balance", "total_margin_balance", "total_initial_margin",
                     "total_maint_margin", "total_unrealized_profit", "available_balance",
                 ) if key in event.info}}
 
-    return {"environment": "DEMO", "classification": "ENGINEERING_OFFLINE_ONLY",
+    return {"environment": "DEMO", "classification": "TEST_ONLY_DEMO_TRANSPORT_INJECTED",
         "decision": HOLD, "native_version": VERSION,
         "orders": [type(o).to_dict(o) for o in orders],
         "positions": [type(p).to_dict(p) for p in cache.positions()],
@@ -238,4 +323,7 @@ def observations(node):
         "order_events": [type(e).to_dict(e) for o in orders for e in o.events],
         "funding_cash": {"source": "UNAVAILABLE", "value": None},
         "mark_index": {"source": "NOT_OBSERVED", "value": None},
+        "unrealized_pnl": {"source": "UNAVAILABLE", "value": None},
+        "realized_pnl": [{"instrument_id": str(p.instrument_id), "source": "NATIVE_DERIVED",
+                          "value": str(p.realized_pnl)} for p in cache.positions()],
         "economic_qualification": False}

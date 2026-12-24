@@ -353,5 +353,36 @@
     "positionSide": "BOTH",
     "stopPrice": "0.00",
     "workingType": "CONTRACT_PRICE"
+  },
+  "trade_template": {
+    "symbol": "BTCUSDT",
+    "id": 501,
+    "orderId": 101,
+    "time": 1700000002000,
+    "commission": "0.04800000",
+    "commissionAsset": "USDT",
+    "price": "60000.00",
+    "qty": "0.004",
+    "quoteQty": "240.00000",
+    "buyer": true,
+    "maker": true,
+    "realizedPnl": "0.00000000",
+    "side": "BUY",
+    "positionSide": "BOTH"
+  },
+  "position_template": {
+    "symbol": "BTCUSDT",
+    "positionSide": "BOTH",
+    "positionAmt": "0.000",
+    "entryPrice": "0.00",
+    "markPrice": "60000.00",
+    "unRealizedProfit": "0.00000000",
+    "liquidationPrice": "0.00",
+    "isolatedMargin": "0.00000000",
+    "updateTime": 1700000004000,
+    "marginType": "cross",
+    "isAutoAddMargin": "false",
+    "leverage": "1",
+    "maxNotionalValue": "1000000.00"
   }
 }

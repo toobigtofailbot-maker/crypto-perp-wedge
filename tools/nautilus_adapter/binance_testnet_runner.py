@@ -34,6 +34,8 @@ class OfflineTransport:
         self.reject_submit = False
         self.reject_cancel = False
         self.uncertain_event = False
+        self.query_failed = False
+        self.uncertain_submit = False
 
     async def request(self, method, url, headers=None, body=None, keys=None, timeout_secs=None):
         parts = urlsplit(url)
@@ -47,10 +49,14 @@ class OfflineTransport:
         self.requests.append({"method": verb, "route": route, "symbol": params.get("symbol"),
                               "source": "TESTNET_SIMULATED_DEMO_OFFLINE"})
         if route == self.fail_route:
+            self.query_failed = True
             raise TimeoutError("B1 offline injected timeout")
         if verb == "POST" and route == "listenKey":
             data = {"listenKey": "B1-OFFLINE-TOKEN-NOT-A-SECRET"}
         elif verb == "POST" and route == "order":
+            if self.uncertain_submit:
+                self.uncertain_event = True
+                raise TimeoutError("B1 offline ACK lost after possible venue acceptance")
             if self.reject_submit:
                 return SimpleNamespace(status=400, headers={}, body=b'{"code":-2010,"msg":"B1 synthetic submit rejection"}')
             data = {**self.fixture["order_response"], "symbol": params["symbol"],
@@ -74,8 +80,12 @@ class OfflineTransport:
             else:
                 b1.require(route in self.fixture["responses"], "unconfigured offline route " + route)
                 data = copy.deepcopy(self.fixture["responses"][route])
+                if params.get("symbol") and isinstance(data, list):
+                    data = [row for row in data if row.get("symbol") == params["symbol"]]
                 if route == "account":
                     data["updateTime"] = time.time_ns() // 1_000_000
+                    if not data["canTrade"]:
+                        self.uncertain_event = True
         else:
             raise ValueError("unapproved offline mutation " + verb + " " + route)
         return SimpleNamespace(status=200, headers={}, body=json.dumps(data).encode())
@@ -133,6 +143,19 @@ class OfflineTransport:
                         cumulative = b1.decimal(row["z"])
                         old = order.filled_qty.as_decimal()
                         duplicate = any(str(trade) == str(row["t"]) for trade in order.trade_ids)
+                        if duplicate:
+                            event = next(e for e in order.events if type(e).__name__ == "OrderFilled"
+                                         and str(e.trade_id) == str(row["t"]))
+                            consistent = (event.last_qty.as_decimal() == b1.decimal(row["l"])
+                                and event.last_px.as_decimal() == b1.decimal(row["L"])
+                                and event.commission.as_decimal() == b1.decimal(row["n"])
+                                and event.commission.currency.code == row["N"]
+                                and (event.liquidity_side.name == "MAKER") == row["m"]
+                                and event.order_side.name == row["S"]
+                                and str(event.venue_order_id) == str(row["i"]))
+                            if not consistent:
+                                self.uncertain_event = True
+                                return  # Contradictory economics cannot be applied to native state.
                         if (not duplicate and (order.is_closed or cumulative != old + b1.decimal(row["l"]))) or (
                                 duplicate and cumulative > old):
                             self.uncertain_event = True
@@ -207,6 +230,7 @@ async def proof(config):
     async with offline_session(config) as state:
         mass = await state.client.generate_mass_status(lookback_mins=None)
         return {**b1.observations(state.node), "native_client": type(state.client).__name__,
+            "trust_observation": b1.inspect_native_snapshot(state, mass, now_ns=time.time_ns()),
             "native_node": type(state.node).__name__, "routes": b1.native_routes(),
             "one_way": not state.client._is_dual_side_position,
             "native_startup_synchronized": state.synchronized,
@@ -215,14 +239,27 @@ async def proof(config):
             "transport": state.transport.requests, "physical": "NOT_EXECUTED"}
 
 
-def submit_offline(state, intent, quotes, *, now_ns, limits, reference):
+def submit_offline(state, intent, quotes, *, now_ns, limits, reference, budget=None):
     """The controlled harness is the sole writer of synthetic B1 order intents."""
     b1.require(type(state.transport) is OfflineTransport and state.synchronized
                and not state.transport.ws_interrupted and not state.transport.uncertain_event,
                "offline startup or stream trust unavailable; HOLD")
+    b1.require(not state.transport.query_failed, "native query failed; HOLD")
     order = b1.prepare_offline_order(state, intent, quotes, now_ns=now_ns,
                                      limits=limits, reference=reference)
     if order is not None:
+        if budget is not None:
+            existing = state.node.kernel.cache.orders()
+            b1.require(set(budget) == {"max_orders", "cumulative_cap"}
+                       and type(budget["max_orders"]) is int and budget["max_orders"] > 0,
+                       "invalid TEST_ONLY order budget")
+            b1.require(len(existing) < budget["max_orders"], "TEST_ONLY order count exhausted")
+            # Reserve submitted quantities, including ambiguous and canceled residuals.
+            reserved = sum((o.quantity.as_decimal() * quotes[str(o.instrument_id)].ask_price.as_decimal()
+                            for o in existing), b1.D(0))
+            proposed = order.quantity.as_decimal() * quotes[str(order.instrument_id)].ask_price.as_decimal()
+            b1.require(reserved + proposed <= b1.decimal(budget["cumulative_cap"]),
+                       "TEST_ONLY cumulative order cap")
         state.strategy.submit_order(order)
     return order
 

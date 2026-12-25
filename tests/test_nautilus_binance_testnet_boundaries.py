@@ -14,6 +14,36 @@ from test_nautilus_binance_testnet import CONFIG, drain, receipt, submit, update
 LIMITS = dict(order_cap="1000", gross_cap="2000", net_cap="2000", fee_reserve="0.001")
 
 
+@pytest.mark.parametrize("case", ["external_order", "external_position", "margin_contradiction"])
+def test_startup_ambiguity_blocks_admission_before_native_submission(case, monkeypatch):
+    from tools.nautilus_adapter.binance_testnet_runner import OfflineTransport
+
+    original = OfflineTransport.__init__
+
+    def inject(self, fixture, symbols):
+        original(self, fixture, symbols)
+        responses = fixture["responses"]
+        if case == "external_order":
+            responses["openOrders"] = responses["allOrders"] = [fixture["order_response"]]
+        elif case == "external_position":
+            responses["positionRisk"] = [{**fixture["position_template"], "positionAmt": "0.010"}]
+        else:
+            responses["account"]["availableBalance"] = "1001"
+
+    monkeypatch.setattr(OfflineTransport, "__init__", inject)
+
+    async def run():
+        async with offline_session(CONFIG) as state:
+            assert not state.synchronized and not state.startup["complete_for_observation"]
+            assert state.startup["reasons"]
+            assert not state.node.kernel.cache.orders()
+            with pytest.raises(ValueError, match="trust unavailable"):
+                submit_offline(state, {}, {}, now_ns=time.time_ns(), limits=LIMITS, reference=None)
+            assert not any(r["route"] == "order" for r in state.transport.requests)
+            receipt("startup-refusal-" + case, state.startup)
+    asyncio.run(run())
+
+
 @pytest.fixture(autouse=True)
 def offline_native_required():
     pytest.importorskip("nautilus_trader")

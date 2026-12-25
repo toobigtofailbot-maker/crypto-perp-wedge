@@ -209,10 +209,13 @@ async def offline_session(config):
             await client._connect()
             for instrument in client._instrument_provider.list_all():
                 node.kernel.cache.add_instrument(instrument)
-            synchronized = await node.kernel.exec_engine.reconcile_execution_state(timeout_secs=2)
             transport.hold_on_uncertain_events(node.kernel.cache)
-            yield SimpleNamespace(node=node, client=client, transport=transport, strategy=strategy,
-                                  synchronized=synchronized)
+            state = SimpleNamespace(node=node, client=client, transport=transport, strategy=strategy)
+            state.startup_mass = await client.generate_mass_status(lookback_mins=None)
+            state.startup = b1.inspect_native_snapshot(state, state.startup_mass, now_ns=time.time_ns())
+            state.synchronized = (state.startup["complete_for_observation"]
+                                  and await node.kernel.exec_engine.reconcile_execution_state(timeout_secs=2))
+            yield state
         finally:
             if node is not None:
                 if client is not None:
@@ -228,9 +231,9 @@ async def offline_session(config):
 
 async def proof(config):
     async with offline_session(config) as state:
-        mass = await state.client.generate_mass_status(lookback_mins=None)
+        mass = state.startup_mass
         return {**b1.observations(state.node), "native_client": type(state.client).__name__,
-            "trust_observation": b1.inspect_native_snapshot(state, mass, now_ns=time.time_ns()),
+            "trust_observation": state.startup,
             "native_node": type(state.node).__name__, "routes": b1.native_routes(),
             "one_way": not state.client._is_dual_side_position,
             "native_startup_synchronized": state.synchronized,

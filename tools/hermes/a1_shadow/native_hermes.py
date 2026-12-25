@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -86,7 +87,6 @@ def guards(provider, model=None, reasoning=None, before_request=None):
         state["attempts"] += 1
         return True
 
-    sync_send, async_send = httpx.Client.send, httpx.AsyncClient.send
     requests_send = requests.Session.send
 
     def httpx_check(request):
@@ -94,19 +94,24 @@ def guards(provider, model=None, reasoning=None, before_request=None):
         request.extensions["timeout"] = {"connect": 10, "read": 90, "write": 30, "pool": 10}
         return billable
 
-    def send(client, request, *args, **kwargs):
-        billable = httpx_check(request)
-        response = sync_send(client, request, *args, **{**kwargs, "follow_redirects": False})
-        if billable:
-            state["status"] = response.status_code
-        return response
+    def protect_clients(module):
+        sync_send, async_send = module.Client.send, module.AsyncClient.send
 
-    async def async_wrapper(client, request, *args, **kwargs):
-        billable = httpx_check(request)
-        response = await async_send(client, request, *args, **{**kwargs, "follow_redirects": False})
-        if billable:
-            state["status"] = response.status_code
-        return response
+        def send(client, request, *args, **kwargs):
+            inference = httpx_check(request)
+            response = sync_send(client, request, *args, **{**kwargs, "follow_redirects": False})
+            if inference:
+                state["status"] = response.status_code
+            return response
+
+        async def async_wrapper(client, request, *args, **kwargs):
+            inference = httpx_check(request)
+            response = await async_send(client, request, *args, **{**kwargs, "follow_redirects": False})
+            if inference:
+                state["status"] = response.status_code
+            return response
+
+        module.Client.send, module.AsyncClient.send = send, async_wrapper
 
     def request_wrapper(client, request, **kwargs):
         billable = check(request.method, request.url, request.headers, request.body or b"")
@@ -117,11 +122,23 @@ def guards(provider, model=None, reasoning=None, before_request=None):
             state["catalog"] = response.json().get("models", [])
         return response
 
-    httpx.Client.send, httpx.AsyncClient.send = send, async_wrapper
+    protect_clients(httpx)
+    # The pinned worker's OpenAI SDK uses httpx2, while Hermes uses httpx.
+    if "httpx2" in sys.modules:
+        protect_clients(sys.modules["httpx2"])
     requests.Session.send = request_wrapper
     hosts = {host, *(route[1] for route in support)}
-    allowed = {item[4][0] for domain in hosts
-               for item in socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)}
+    allowed = set()
+    for domain in sorted(hosts):
+        for attempt in range(3):
+            try:
+                answers = socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)
+                break
+            except socket.gaierror:
+                if attempt == 2:
+                    raise
+                time.sleep(1)
+        allowed.update(item[4][0] for item in answers)
     if not allowed or not all(ipaddress.ip_address(ip).is_global for ip in allowed):
         raise RuntimeError("A1_PROVIDER_DNS_DENIED")
 

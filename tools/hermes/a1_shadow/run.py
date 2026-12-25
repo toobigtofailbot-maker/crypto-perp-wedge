@@ -233,6 +233,7 @@ def main():
         p.add_argument("--" + name, required=True)
     p.add_argument("--image", default="cpw-extreme-hermes:wp-extreme-hermes-01")
     p.add_argument("--resume-scout", nargs=2, metavar=("EVENTS", "SHA256"))
+    p.add_argument("--resume-critic", nargs=2, metavar=("EVENTS", "SHA256"))
     args = p.parse_args()
     out = external_new(args.output)
     budget = Budget()
@@ -288,7 +289,7 @@ def main():
                 reports, receipts = {}, {}
                 # Both specialists see the same source independently; neither sees the other's report.
                 for role in ROLES[:2]:
-                    resume = args.resume_scout if not prior and role == ROLES[0] else None
+                    resume = (args.resume_scout if role == ROLES[0] else args.resume_critic) if not prior else None
                     reports[role], receipts[role] = hermes_turn(role, s, h_model, h_effort, args.home, target,
                                                                args.image, budget, resume=resume)
                 traces = []
@@ -320,7 +321,11 @@ def main():
         reason = str(exc) if isinstance(exc, Rejected) else type(exc).__name__
         if transport.get("status") in (402, 429):
             reason = "SUBSCRIPTION_USAGE_LIMIT"
-        write_json(out / "HOLD.json", {"state": "HOLD", "not_authority": True, "reason": reason,
+        import traceback
+        frames = [f"{Path(f.filename).name}:{f.name}:{f.lineno}" for f in traceback.extract_tb(exc.__traceback__)]
+        if isinstance(exc, ImportError):
+            frames.append("module:" + str(exc.name))
+        write_json(out / "HOLD.json", {"state": "HOLD", "not_authority": True, "reason": reason, "frames": frames,
                                       "subscription_usage": budget.receipt()})
         return 2 if reason == "OWNER_NATIVE_SIGN_IN_REQUIRED" else 1
     write_json(out / "batch.json", {"state": "COMPLETED_NONAUTHORITATIVE", "not_authority": True,

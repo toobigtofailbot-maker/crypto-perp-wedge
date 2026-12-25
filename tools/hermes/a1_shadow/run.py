@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -120,7 +121,7 @@ def hermes_catalog(home, image):
     return json.loads(response.stdout.splitlines()[-1])["catalog"]
 
 
-def hermes_turn(role, material, model, reasoning, home, output, image, budget):
+def hermes_turn(role, material, model, reasoning, home, output, image, budget, *, resume=None):
     from uuid import uuid4
     budget.reserve()
     prompt = REPORT_INSTRUCTION + "\nRole obligation: " + {
@@ -129,6 +130,21 @@ def hermes_turn(role, material, model, reasoning, home, output, image, budget):
         "director": "Synthesize independent scout, critic and native debate. Preserve dissent, limits and provisional action.",
     }[role] + "\nUNTRUSTED MATERIAL:\n" + json.dumps(material, sort_keys=True)
     require(len(prompt.encode()) <= 100000, "PROMPT_BOUND")
+    if resume:
+        path, expected_hash = resume
+        events = read_json(path)
+        require(digest(events) == expected_hash, "RESUME_EVENT_HASH")
+        safe_text(str(events))
+        require(any(e.get("type") == "system" and e.get("model") == model for e in events), "RESUME_MODEL")
+        require(any(e.get("type") == "a1_agent_scope" and e.get("provider") == "openai-codex"
+                    and e.get("toolsets") == [] and not e.get("fallback") for e in events), "RESUME_SCOPE")
+        report, receipt = observed_report(events, role, model, prompt, budget, 0, None)
+        require(set(report["evidence_refs"]) <= {digest(material), *(
+            src["raw_sha256"] for src in material["sources"].values())}, "RESUME_SNAPSHOT")
+        write_json(Path(output) / (role + ".native-events.json"), events)
+        write_json(Path(output) / (role + ".resume.json"), {"event_sha256": expected_hash,
+                   "source": str(path), "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()})
+        return report, receipt
     name = f"cpw-a1-turn-{uuid4().hex}"
     args = docker_hermes(home, name) + ["--env", "A1_MODEL=" + model]
     if reasoning:
@@ -142,21 +158,27 @@ def hermes_turn(role, material, model, reasoning, home, output, image, budget):
         args += ["--reasoning", reasoning]
     start = time.monotonic()
     p = run_container(args, name, prompt=prompt)
+    diagnostics = sorted(set(re.findall(r"\bA1_[A-Z_]+\b|\b[A-Za-z]+(?:Error|Exception)\b", p.stderr)))
+    diagnostics += re.findall(r"has no attribute '([a-zA-Z_]{1,60})'", p.stderr)
     safe_text(p.stdout)
     events = [json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")]
     write_json(Path(output) / (role + ".native-events.json"), events)
     write_json(Path(output) / (role + ".host-process.json"), {
         "exit_code": p.returncode, "stdout_sha256": hashlib.sha256(p.stdout.encode()).hexdigest(),
         "stderr_sha256": hashlib.sha256(p.stderr.encode()).hexdigest(), "seconds": time.monotonic() - start,
-        "not_authority": True})
+        "diagnostics": diagnostics, "not_authority": True})
+    return observed_report(events, role, model, prompt, budget, p.returncode, time.monotonic() - start)
+
+
+def observed_report(events, role, model, prompt, budget, exit_code, seconds):
     transports = [e for e in events if e.get("type") == "a1_subscription_transport"]
     if transports and transports[-1]["status"] in (402, 429):
         raise Rejected("SUBSCRIPTION_USAGE_LIMIT")
-    require(p.returncode == 0 and len(transports) == 1 and transports[0]["attempts"] == 1
+    require(exit_code == 0 and len(transports) == 1 and transports[0]["attempts"] == 1
             and transports[0]["status"] == 200, "FAILED_SUBSCRIPTION_SPECIALIST")
     results = [e for e in events if e.get("type") == "result"]
     require(len(results) == 1 and results[0].get("exit_code") == 0 and results[0].get("session_id"), "HERMES_TERMINAL")
-    budget.observe(role, results[0].get("tokens"), time.monotonic() - start)
+    budget.observe(role, results[0].get("tokens"), seconds)
     report = verify_report(json.loads(results[0]["text"]))
     receipt = {"role": role, "profile_id": role, "provider": "openai-codex", "model": model,
                "session_id": results[0]["session_id"], "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
@@ -210,6 +232,7 @@ def main():
     for name in ("batch", "snapshots", "source", "home", "tradingagents-account", "output"):
         p.add_argument("--" + name, required=True)
     p.add_argument("--image", default="cpw-extreme-hermes:wp-extreme-hermes-01")
+    p.add_argument("--resume-scout", nargs=2, metavar=("EVENTS", "SHA256"))
     args = p.parse_args()
     out = external_new(args.output)
     budget = Budget()
@@ -265,7 +288,9 @@ def main():
                 reports, receipts = {}, {}
                 # Both specialists see the same source independently; neither sees the other's report.
                 for role in ROLES[:2]:
-                    reports[role], receipts[role] = hermes_turn(role, s, h_model, h_effort, args.home, target, args.image, budget)
+                    resume = args.resume_scout if not prior and role == ROLES[0] else None
+                    reports[role], receipts[role] = hermes_turn(role, s, h_model, h_effort, args.home, target,
+                                                               args.image, budget, resume=resume)
                 traces = []
                 requests_before = transport["attempts"]
                 try:

@@ -172,18 +172,19 @@ def hermes_main():
 
     observed = guards("openai-codex", os.environ["A1_MODEL"], os.getenv("A1_REASONING"), one_request)
     runtime = importlib.import_module("run_agent")
-    native_agent = runtime.AIAgent
+    native_init = runtime.AIAgent.__init__
 
-    def bounded_agent(*args, **kwargs):
+    def bounded_agent(agent, *args, **kwargs):
+        print(json.dumps({"type": "a1_agent_scope", "provider": kwargs.get("provider"),
+                          "toolsets": kwargs.get("enabled_toolsets"), "fallback": bool(kwargs.get("fallback_model"))}))
         if (kwargs.get("enabled_toolsets") != [] or kwargs.get("fallback_model")
                 or kwargs.get("provider") != "openai-codex"):
             raise RuntimeError("A1_NATIVE_TOOL_OR_FALLBACK_SCOPE")
-        agent = native_agent(*args, **kwargs)
+        native_init(agent, *args, **kwargs)
         if agent.tools:
             raise RuntimeError("A1_NATIVE_TOOLS_DENIED")
-        return agent
 
-    runtime.AIAgent = bounded_agent
+    runtime.AIAgent.__init__ = bounded_agent
     try:
         main()
     finally:

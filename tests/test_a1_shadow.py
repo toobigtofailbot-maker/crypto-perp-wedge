@@ -170,6 +170,15 @@ def test_catalog_preference_and_confirmed_reasoning_only():
         choose_model([])
 
 
+def test_resume_rejects_changed_receipt_before_model_call(tmp_path):
+    from tools.hermes.a1_shadow.run import hermes_turn
+    path = tmp_path / "events.json"
+    write_json(path, [])
+    with pytest.raises(Rejected, match="RESUME_EVENT_HASH"):
+        hermes_turn(ROLES[0], snapshot(), "fixture", "low", None, tmp_path, None, Budget(),
+                    resume=(path, "0" * 64))
+
+
 def test_file_parser_duplicate_nonfinite_secret_and_no_overwrite(tmp_path, monkeypatch):
     p = tmp_path / "packet.json"
     p.write_text('{"a":1,"a":2}')

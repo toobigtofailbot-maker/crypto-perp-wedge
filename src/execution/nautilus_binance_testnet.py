@@ -220,6 +220,40 @@ def reconciliation_hold(*, complete=False, one_way=False, fresh=False, known_his
             "snapshot_observable": all((complete, one_way, fresh, known_history))}
 
 
+def checked_mass(mass, queries):
+    """Collapse only proven duplicate reads, retaining the original native mass intact."""
+    if mass is None:
+        return None
+    raw = mass.to_dict()
+    reads = [q for q in queries if q["route"] == "userTrades"]
+    by_symbol = {}
+    for query in reads:
+        by_symbol.setdefault(query["symbol"], []).append(query)
+    if not reads or any(len(pair) != 2 or pair[0] != pair[1] or "response_sha256" not in pair[0]
+                        for pair in by_symbol.values()):
+        return mass
+    unique = {}
+    counts = {}
+    for venue_id, reports in raw["fill_reports"].items():
+        for report in reports:
+            symbol = report["instrument_id"].removesuffix("-PERP.BINANCE")
+            key = (symbol, venue_id, report["trade_id"])
+            unique.setdefault(key, []).append(report)
+    for key, pair in unique.items():
+        if len(pair) != 2 or key[0] not in by_symbol:
+            return mass
+        if any({k: v for k, v in row.items() if k not in {"report_id", "ts_init"}} !=
+               {k: v for k, v in pair[0].items() if k not in {"report_id", "ts_init"}} for row in pair[1:]):
+            return mass
+        counts[key[0]] = counts.get(key[0], 0) + 1
+    if not unique or any(counts.get(s, 0) != pair[0]["rows"] for s, pair in by_symbol.items()):
+        return mass
+    raw["fill_reports"] = {}
+    for (_, venue_id, _), pair in unique.items():
+        raw["fill_reports"].setdefault(venue_id, []).append(pair[0])
+    return type(mass).from_dict(raw)
+
+
 def inspect_native_snapshot(state, mass, *, now_ns):
     """Compare native venue reports with native cache without granting order authority."""
     cache = state.node.kernel.cache
@@ -263,14 +297,18 @@ def inspect_native_snapshot(state, mass, *, now_ns):
             if order is None or order.strategy_id != state.strategy.id:
                 reasons.append("EXTERNAL_OR_UNKNOWN_ORDER")
             elif (row.venue_order_id != order.venue_order_id or row.order_status != order.status
+                  or row.instrument_id != order.instrument_id or row.order_side != order.side
+                  or row.quantity != order.quantity or row.account_id != order.account_id
                   or row.filled_qty != order.filled_qty):
                 reasons.append("ORDER_REPORT_MISMATCH")
             reported_ids.add(row.client_order_id)
         if any(o.client_order_id not in reported_ids for o in cache.orders_open() + cache.orders_inflight()):
             reasons.append("PENDING_ORDER_REPORT_MISSING")
+        if any(o.client_order_id not in reported_ids for o in cache.orders() if o.trade_ids):
+            reasons.append("FILLED_ORDER_REPORT_MISSING")
         venue_trades = {(row.venue_order_id, row.trade_id) for row in fills}
         native_fills = [e for o in cache.orders() for e in o.events if type(e).__name__ == "OrderFilled"]
-        if len(venue_trades) != len(fills):
+        if len(venue_trades) != len(fills) or len({(r.instrument_id, r.trade_id) for r in fills}) != len(fills):
             reasons.append("DUPLICATE_VENUE_TRADE_ID")
         if venue_trades != {(e.venue_order_id, e.trade_id) for e in native_fills}:
             reasons.append("FILL_LINEAGE_MISMATCH")
@@ -278,15 +316,19 @@ def inspect_native_snapshot(state, mass, *, now_ns):
             match = next((e for e in native_fills if e.trade_id == row.trade_id
                           and e.venue_order_id == row.venue_order_id), None)
             if match is not None and (match.last_qty != row.last_qty or match.last_px != row.last_px
+                                      or match.instrument_id != row.instrument_id or match.account_id != row.account_id
+                                      or match.order_side != row.order_side or match.liquidity_side != row.liquidity_side
                                       or match.commission != row.commission):
                 reasons.append("FILL_ECONOMICS_MISMATCH")
         venue_positions = {row.instrument_id: row for row in positions}
         native_positions = {p.instrument_id: p for p in cache.positions_open()}
+        if len(positions) != len(venue_positions) or len(cache.positions_open()) != len(native_positions):
+            reasons.append("DUPLICATE_POSITION")
         if set(venue_positions) != set(native_positions):
             reasons.append("POSITION_SET_MISMATCH")
         for identifier, row in venue_positions.items():
             native = native_positions.get(identifier)
-            if identifier not in ids or (native is not None and (
+            if row.account_id != mass.account_id or identifier not in ids or (native is not None and (
                     row.quantity != native.quantity or row.position_side.name != native.side.name)):
                 reasons.append("POSITION_REPORT_MISMATCH")
     if reasons:
@@ -296,6 +338,29 @@ def inspect_native_snapshot(state, mass, *, now_ns):
             "configured_instruments": sorted(str(i) for i in ids),
             "counts": {"accounts": len(accounts), "orders": len(orders), "fills": len(fills),
                        "positions": len(positions)}, "resume": False, "new_orders": False}
+
+
+def position_observations(state, rows):
+    """Read typed native REST position risk fields against the native cache."""
+    positions = {str(p.instrument_id): p for p in state.node.kernel.cache.positions_open()}
+    result = {}
+    for row in rows:
+        identifier = row.symbol + "-PERP.BINANCE"
+        position = positions.get(identifier)
+        mark = decimal(row.markPrice)
+        quantity = decimal(row.positionAmt)
+        if (identifier in result or position is None or quantity != position.signed_decimal_qty()
+                or mark <= 0 or row.positionSide.name != "BOTH"):
+            state.transport.uncertain_event = True
+            raise ValueError("ambiguous native position risk; HOLD")
+        result[identifier] = {"source": "TEST_ONLY_DEMO_TRANSPORT_INJECTED",
+            "quantity": str(quantity), "mark": str(mark), "unrealized_pnl": row.unRealizedProfit,
+            "margin_type": row.marginType, "leverage": str(row.leverage), "update_ms": row.updateTime,
+            "notional_usdt": str(quantity * mark), "notional_source": "NATIVE_DERIVED"}
+    if set(result) != set(positions):
+        state.transport.uncertain_event = True
+        raise ValueError("missing native position risk; HOLD")
+    return result
 
 
 def observations(node):
@@ -323,6 +388,7 @@ def observations(node):
         "order_events": [type(e).to_dict(e) for o in orders for e in o.events],
         "funding_cash": {"source": "UNAVAILABLE", "value": None},
         "mark_index": {"source": "NOT_OBSERVED", "value": None},
+        "cash_conservation": "NOT_PROVEN",
         "unrealized_pnl": {"source": "UNAVAILABLE", "value": None},
         "realized_pnl": [{"instrument_id": str(p.instrument_id), "source": "NATIVE_DERIVED",
                           "value": str(p.realized_pnl)} for p in cache.positions()],

@@ -24,9 +24,17 @@ another offline intent can submit.
 
 The pinned native client can request populated symbol history twice because
 cache symbols carry `-PERP` and venue position symbols omit it. The B1 observer
-refuses the resulting duplicate trade IDs. The raw reports remain inspectable.
-Qualifying a complete populated-history observation remains blocked on this
-native limitation. The accepted P1 seven-fill HOLD boundary still applies.
+preserves the raw reports. It accepts a repeated read only with two identical
+normalized queries, matching response hashes, exact row counts and identical
+native fill fields apart from report identity and receipt time. The native engine
+reconciles the checked report against the existing cache. Conflicts retain HOLD.
+The accepted P1 seven-fill HOLD boundary still applies.
+
+The strategy submission test covers lost, missing and corrupt acknowledgements
+and a late acknowledgement. A single submission remains linked to its native
+order. Uncertainty prevents further submission. Synthetic position-risk
+observations include mark, notional and unrealized PnL. Funding cash, index
+and full wallet conservation require independent source evidence.
 
 Release preflight records absent B1-specific H004/D4 validation permissions and
 a qualified mixed Windows/Linux/N2 service seat. The previous full release

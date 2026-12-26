@@ -9,6 +9,7 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager
 import copy
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -56,6 +57,10 @@ class OfflineTransport:
         elif verb == "POST" and route == "order":
             if self.uncertain_submit:
                 self.uncertain_event = True
+                if self.uncertain_submit == "corrupt":
+                    return SimpleNamespace(status=200, headers={}, body=b'{')
+                if self.uncertain_submit == "missing":
+                    return SimpleNamespace(status=200, headers={}, body=b'')
                 raise TimeoutError("B1 offline ACK lost after possible venue acceptance")
             if self.reject_submit:
                 return SimpleNamespace(status=400, headers={}, body=b'{"code":-2010,"msg":"B1 synthetic submit rejection"}')
@@ -88,7 +93,16 @@ class OfflineTransport:
                         self.uncertain_event = True
         else:
             raise ValueError("unapproved offline mutation " + verb + " " + route)
-        return SimpleNamespace(status=200, headers={}, body=json.dumps(data).encode())
+        body = json.dumps(data).encode()
+        if route == "userTrades":
+            b1.require(not (set(params) - {"symbol", "startTime", "endTime", "limit", "orderId",
+                                            "fromId", "timestamp", "signature", "recvWindow"}),
+                       "unknown trade query scope; HOLD")
+            self.requests[-1].update(
+                filters={k: params[k] for k in ("symbol", "startTime", "endTime", "limit", "orderId", "fromId")
+                         if k in params},
+                response_sha256=hashlib.sha256(body).hexdigest(), rows=len(data))
+        return SimpleNamespace(status=200, headers={}, body=body)
 
     def websocket_class(self):
         transport = self
@@ -211,8 +225,7 @@ async def offline_session(config):
                 node.kernel.cache.add_instrument(instrument)
             transport.hold_on_uncertain_events(node.kernel.cache)
             state = SimpleNamespace(node=node, client=client, transport=transport, strategy=strategy)
-            state.startup_mass = await client.generate_mass_status(lookback_mins=None)
-            state.startup = b1.inspect_native_snapshot(state, state.startup_mass, now_ns=time.time_ns())
+            state.startup_mass, state.startup = await observe_mass(state)
             state.synchronized = (state.startup["complete_for_observation"]
                                   and await node.kernel.exec_engine.reconcile_execution_state(timeout_secs=2))
             yield state
@@ -227,6 +240,22 @@ async def offline_session(config):
                 node.kernel.dispose()
             for cached in caches:
                 cached.cache_clear()
+
+
+async def observe_mass(state, *, reconcile=False):
+    """Keep the original native report and bind its comparison to this query window."""
+    start = len(state.transport.requests)
+    mass = await state.client.generate_mass_status(lookback_mins=None)
+    queries = state.transport.requests[start:]
+    checked = b1.checked_mass(mass, queries)
+    observation = b1.inspect_native_snapshot(state, checked, now_ns=time.time_ns())
+    if checked is not mass:
+        observation["repeated_query_proof"] = [q for q in queries if q["route"] == "userTrades"]
+    if reconcile:
+        b1.require(observation["complete_for_observation"] and state.synchronized
+                   and not state.transport.ws_interrupted, "native reconciliation refused; HOLD")
+        state.node.kernel.exec_engine.reconcile_execution_mass_status(checked)
+    return mass, observation
 
 
 async def proof(config):

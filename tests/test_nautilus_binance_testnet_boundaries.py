@@ -7,7 +7,7 @@ import json
 import pytest
 
 from src.execution import nautilus_binance_testnet as b1
-from tools.nautilus_adapter.binance_testnet_runner import offline_session, submit_offline
+from tools.nautilus_adapter.binance_testnet_runner import offline_session, submit_offline, observe_mass
 from test_nautilus_binance_testnet import CONFIG, drain, receipt, submit, update
 
 
@@ -238,16 +238,36 @@ def test_two_symbol_snapshot_distinguishes_complete_missing_and_unknown_history(
     asyncio.run(run())
 
 
-def test_uncertain_submission_never_retries():
+@pytest.mark.parametrize("fault", ["lost", "missing", "corrupt"])
+def test_uncertain_submission_never_retries(fault):
     async def run():
         async with offline_session(CONFIG) as state:
-            state.transport.uncertain_submit = True
-            with pytest.raises(TimeoutError, match="ACK lost"):
-                await submit(state, "BTCUSDT", "0.010")
+            state.transport.uncertain_submit = fault
+            now = time.time_ns()
+            quotes = {str(i.id): quote(i, now, "60000" if i.base_currency.code == "BTC" else "3000")
+                      for i in state.client._instrument_provider.list_all()}
+            intent = dict(request_id="ack-" + fault, instrument_id="BTCUSDT-PERP.BINANCE", target_qty="0.010")
+            order = submit_offline(state, intent, quotes, now_ns=now, limits=LIMITS, reference=("60000", now))
+            await drain()
+            assert state.node.kernel.cache.order(order.client_order_id) is order
+            assert [type(e).__name__ for e in order.events] == ["OrderInitialized", "OrderSubmitted"]
+            assert order.venue_order_id is None and not order.trade_ids
             assert state.transport.uncertain_event
             with pytest.raises(ValueError, match="trust unavailable"):
                 submit_offline(state, {}, {}, now_ns=time.time_ns(), limits=LIMITS, reference=None)
             assert sum(r["method"] == "POST" and r["route"] == "order" for r in state.transport.requests) == 1
+            mass, result = await observe_mass(state)
+            assert "PENDING_ORDER_REPORT_MISSING" in result["reasons"]
+            assert not result["new_orders"] and not result["resume"]
+            pending = b1.observations(state.node)
+            update(state, order, venue_id=211)
+            await drain()
+            assert order.status.name == "ACCEPTED" and str(order.venue_order_id) == "211"
+            assert state.transport.uncertain_event
+            with pytest.raises(ValueError, match="trust unavailable"):
+                submit_offline(state, intent, quotes, now_ns=now, limits=LIMITS, reference=("60000", now))
+            receipt("ack-" + fault, dict(observation=result, pending=pending,
+                                        late_ack=b1.observations(state.node), requests=state.transport.requests))
     asyncio.run(run())
 
 
@@ -275,18 +295,45 @@ def test_native_two_symbol_rest_reports_detect_duplicate_ids_and_fee_change():
                 responses["positionRisk"].append({**state.transport.fixture["position_template"],
                     "symbol": symbol, "positionAmt": quantity, "entryPrice": price, "markPrice": price,
                     "updateTime": now_ms})
-            mass = await state.client.generate_mass_status(lookback_mins=None)
-            result = b1.inspect_native_snapshot(state, mass, now_ns=time.time_ns())
+            mass, result = await observe_mass(state)
             receipt("rest-debug", dict(result=result, mass=mass.to_dict(), requests=state.transport.requests))
             # Pinned native active-symbol collection includes both PERP cache symbols
             # and plain venue symbols, issuing each normalized trade query twice.
-            assert result["reasons"] == ["DUPLICATE_VENUE_TRADE_ID"], result
-            assert result["counts"] == {"accounts": 1, "orders": 2, "fills": 4, "positions": 2}
+            assert result["complete_for_observation"], result
+            assert result["counts"] == {"accounts": 1, "orders": 2, "fills": 2, "positions": 2}
+            raw = mass.to_dict()
+            assert sum(map(len, raw["fill_reports"].values())) == 4
+            reads = result["repeated_query_proof"]
+            checked = b1.checked_mass(mass, reads)
+            assert checked is not mass and mass.to_dict() == raw
+            conflicting = mass.to_dict()
+            conflicting["fill_reports"]["101"][1]["commission"] = "0.25000000 USDT"
+            conflict = type(mass).from_dict(conflicting)
+            assert b1.checked_mass(conflict, reads) is conflict
+            assert b1.checked_mass(mass, reads[:-1]) is mass
+            changed_reads = [dict(q) for q in reads]
+            changed_reads[0]["response_sha256"] = "different"
+            assert b1.checked_mass(mass, changed_reads) is mass
             before = b1.observations(state.node)
+            risk = b1.position_observations(state, await state.client._futures_http_account.query_futures_position_risk())
+            assert sum(D(row["notional_usdt"]) for row in risk.values()) == D("900")
+            assert all(D(row["unrealized_pnl"]) == 0 for row in risk.values())
+            assert before["cash_conservation"] == "NOT_PROVEN"
+            _, applied = await observe_mass(state, reconcile=True)
+            assert applied["complete_for_observation"]
+            await drain()
+            assert b1.observations(state.node) == before
+            assert len([e for e in before["order_events"] if e["type"] == "OrderFilled"]) == 2
+            assert sum(D(p["realized_pnl"].split()[0]) for p in before["positions"]) == D("-0.36")
+            _, replay = await observe_mass(state, reconcile=True)
+            assert replay["complete_for_observation"]
+            assert b1.observations(state.node) == before
             responses["userTrades"][0]["commission"] = "0.25"
             changed = await state.client.generate_mass_status(lookback_mins=None)
             negative = b1.inspect_native_snapshot(state, changed, now_ns=time.time_ns())
             assert "FILL_ECONOMICS_MISMATCH" in negative["reasons"]
+            with pytest.raises(ValueError, match="reconciliation refused"):
+                await observe_mass(state, reconcile=True)
             assert b1.observations(state.node) == before
             with pytest.raises(ValueError, match="trust unavailable"):
                 submit_offline(state, {}, {}, now_ns=time.time_ns(), limits=LIMITS, reference=None)
@@ -294,8 +341,9 @@ def test_native_two_symbol_rest_reports_detect_duplicate_ids_and_fee_change():
             wrong_position = await state.client.generate_mass_status(lookback_mins=None)
             position_negative = b1.inspect_native_snapshot(state, wrong_position, now_ns=time.time_ns())
             assert "POSITION_REPORT_MISMATCH" in position_negative["reasons"]
-            receipt("two-symbol-rest-reconciliation", dict(duplicate_refusal=result, fee_refusal=negative,
-                    position_refusal=position_negative, mass=mass.to_dict(), decision=b1.HOLD))
+            receipt("two-symbol-rest-reconciliation", dict(positive=result, replay=replay, fee_refusal=negative,
+                    position_refusal=position_negative, mass=raw, checked=checked.to_dict(),
+                    native=before, position_risk=risk, decision=b1.HOLD))
     asyncio.run(run())
 
 

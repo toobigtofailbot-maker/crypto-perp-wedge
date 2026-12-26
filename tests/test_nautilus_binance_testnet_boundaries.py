@@ -381,3 +381,159 @@ def test_adverse_history_and_account_boundaries(case):
                 assert len(state.transport.requests) == before
             receipt("adverse-" + case, b1.observations(state.node))
     asyncio.run(run())
+
+@pytest.fixture
+def demo_gate(monkeypatch):
+    """Ephemeral TEST_ONLY signing and replay fixtures. No operational trust or credentials."""
+    from types import SimpleNamespace
+    from threading import Lock
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from tools.nautilus_adapter.binance_testnet_runner import OfflineTransport, FIXTURE
+
+    async def instruments():
+        async with offline_session(CONFIG) as state:
+            return {str(i.id): b1.hashlib.sha256(json.dumps(
+                i.info, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                for i in state.client._instrument_provider.list_all()}
+
+    key = Ed25519PrivateKey.generate()
+    now = int(time.time())
+    binding = dict(owner="Karl", operator="TEST_ONLY", session="TEST_ONLY", head="a" * 40,
+        account="b" * 64, secret_ref="TEST_ONLY", instruments=asyncio.run(instruments()),
+        limits=dict(wallet="1000", max_requests=30, max_weight=100, max_sockets=1, max_seconds=120,
+                    max_orders=0, max_cancels=0, max_notional="0", max_leverage=1, margin_mode="CROSSED"),
+        nonce="c" * 32, start=now - 1, expiry=now + 60, actions=["READ_FIRST"])
+    calls, burned, lock = [], set(), Lock()
+
+    def consume(digest, nonce, expiry):
+        with lock:
+            if authority.revoked or nonce in burned or expiry <= time.time():
+                return False
+            burned.add(nonce)
+            return True
+
+    def open_read_only(card):
+        transport = OfflineTransport(json.loads(FIXTURE.read_text()), CONFIG["symbols"])
+        transport.account_fingerprint = authority.account
+        transport.margin_mode = "CROSSED"
+        calls.append(transport)
+        return transport, ("TEST_ONLY", "TEST_ONLY")
+
+    authority = SimpleNamespace(public_key=key.public_key().public_bytes_raw(), binding=binding,
+        consume=consume, revoked=False, open_read_only=open_read_only, account=binding["account"])
+    monkeypatch.setattr(b1, "_demo_authority", lambda: authority)
+
+    def signed(**changes):
+        card = dict(binding, profile=b1.PROFILE, routes=b1.URLS, native=b1.VERSION,
+                    trader_id=CONFIG["trader_id"], mode="ONE_WAY_NETTING")
+        card.update(changes)
+        raw = json.dumps(card, sort_keys=True, separators=(",", ":")).encode()
+        authority.card_sha256 = b1.hashlib.sha256(raw).hexdigest()
+        return raw, key.sign(b"CPW/B1-E/DEMO/v1\0" + raw)
+    return authority, signed, calls
+
+
+@pytest.mark.parametrize("case", ["unsigned", "signature", "tamper", "owner", "operator", "session",
+    "head", "account", "secret_ref", "instruments", "limits", "routes", "actions", "expiry",
+    "start", "revoked", "missing_trust", "wrong_symbol", "wrong_trader", "wrong_key"])
+def test_demo_denies_before_transport_or_factory(demo_gate, monkeypatch, case):
+    authority, signed, calls = demo_gate
+    config = dict(CONFIG)
+    permit = signed()
+    if case == "unsigned":
+        permit = None
+    elif case == "signature":
+        permit = (permit[0], bytes(64))
+    elif case == "tamper":
+        permit = (permit[0] + b" ", permit[1])
+    elif case == "revoked":
+        authority.revoked = True
+    elif case == "missing_trust":
+        monkeypatch.setattr(b1, "_demo_authority", lambda: None)
+    elif case == "wrong_key":
+        authority.public_key = bytes(32)
+    elif case == "wrong_symbol":
+        config["symbols"] = ["BTCUSDT", "SOLUSDT"]
+    elif case == "wrong_trader":
+        config["trader_id"] = "CPWB1-000000000002"
+    elif case in ("start", "expiry"):
+        now = int(time.time())
+        start = now + 10 if case == "start" else now - 20
+        authority.binding.update(start=start, expiry=start + 10)
+        permit = signed()
+    else:
+        value = {"routes": {**b1.URLS, "rest": "https://fapi.binance.com"},
+                 "actions": ["SUBMIT"], "limits": {**authority.binding["limits"], "max_orders": 1},
+                 "instruments": {}}.get(case, "mismatch")
+        permit = signed(**{case: value})
+    monkeypatch.setattr(b1, "_native_config", lambda *args: pytest.fail("factory before authorization"))
+    with pytest.raises(PermissionError, match="exact owner action permit"):
+        b1.physical_node(config, permit)
+    assert not calls
+
+
+@pytest.mark.parametrize("case", ["wallet", "max_notional", "max_cancels", "max_orders",
+                                  "max_requests", "max_seconds", "max_weight", "max_sockets"])
+def test_demo_refuses_invalid_even_signed_budget(demo_gate, case):
+    authority, signed, calls = demo_gate
+    authority.binding["limits"][case] = "1" if case == "max_notional" else -1
+    with pytest.raises(PermissionError):
+        b1.physical_node(CONFIG, signed())
+    assert not calls
+
+
+def test_demo_single_use_read_first_real_native_factories(demo_gate):
+    authority, signed, calls = demo_gate
+    permit = signed()
+    result = b1.physical_node(CONFIG, permit)
+    assert result == {"decision": b1.HOLD, "read_first": True, "new_orders": False, "resume": False}
+    with pytest.raises(PermissionError):
+        b1.physical_node(CONFIG, permit)
+    assert len(calls) == 1
+    requests = calls[0].requests
+    assert {"account", "dual", "positionRisk", "exchangeInfo"} <= {r["route"] for r in requests}
+    assert all(r["method"] == "GET" or r["route"] == "listenKey" for r in requests)
+    receipt("permit-read-first", dict(classification="TEST_ONLY", result=result, requests=requests))
+
+
+def test_demo_wrong_account_consumes_without_retry(demo_gate):
+    authority, signed, calls = demo_gate
+    authority.account = "d" * 64
+    permit = signed()
+    for _ in range(2):
+        with pytest.raises(PermissionError, match="NO_RESUME"):
+            b1.physical_node(CONFIG, permit)
+    assert len(calls) == 1 and not any(r["route"] == "order" for r in calls[0].requests)
+
+
+def test_demo_request_budget_stops_before_private_account(demo_gate):
+    authority, signed, calls = demo_gate
+    authority.binding["limits"]["max_requests"] = 1
+    with pytest.raises(PermissionError, match="NO_RESUME"):
+        b1.physical_node(CONFIG, signed())
+    assert len(calls) == 1 and [r["route"] for r in calls[0].requests] == ["exchangeInfo"]
+
+
+def test_demo_cannot_cancel_even_task_orders(demo_gate):
+    authority, signed, calls = demo_gate
+    b1.physical_node(CONFIG, signed())
+    with pytest.raises(PermissionError):
+        asyncio.run(calls[0].request("DELETE", b1.URLS["rest"] + "/fapi/v1/order"))
+    assert all(r["route"] != "order" for r in calls[0].requests)
+
+
+def test_demo_atomic_replay_race(demo_gate):
+    from concurrent.futures import ThreadPoolExecutor
+    authority, signed, calls = demo_gate
+    permit = signed()
+
+    def check():
+        try:
+            b1._authorize(CONFIG, permit, authority)
+        except ValueError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum(pool.map(lambda _: check(), range(8))) == 1
+    assert not calls

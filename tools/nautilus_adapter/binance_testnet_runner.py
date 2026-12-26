@@ -1,4 +1,4 @@
-"""Manual B1 DEMO offline proof. No physical mode or credential resolver.
+"""Manual B1 DEMO offline proof. No operational trust or credential resolver.
 
 The only replaced components are the HTTP and WebSocket transport objects.
 Factory, provider, private client, native events and engine remain upstream.
@@ -185,8 +185,54 @@ class OfflineTransport:
 @asynccontextmanager
 async def offline_session(config):
     """One native node; caller must also use process-level network isolation."""
-    b1.validate_profile(config)
-    b1.native_routes()
+    fixture = json.loads(FIXTURE.read_text())
+    transport = OfflineTransport(fixture, config["symbols"])
+    async with _native_session(config, transport, b1.offline_config(config)) as state:
+        yield state
+
+
+def read_first(config, card, authority):
+    """Only a trusted, bounded controller can provide a DEMO transport after consumption."""
+    async def observe():
+        transport, credentials = authority.open_read_only(card)
+        b1.require(type(credentials) is tuple and len(credentials) == 2
+                   and all(type(v) is str and v for v in credentials), "missing DEMO binding")
+        native_config = b1._native_config(config, *credentials)
+        # The upstream client needs a listen key for the observation stream. No
+        # order, cancel, alternate host, reconnect or extra request is permitted.
+        request = transport.request
+        count = 0
+
+        async def bounded(method, url, *args, **kwargs):
+            nonlocal count
+            count += 1
+            parts = urlsplit(url)
+            verb = str(method).rsplit(".", 1)[-1].upper()
+            route = parts.path.rsplit("/", 1)[-1]
+            allowed = {"exchangeInfo", "account", "positionRisk", "symbolConfig", "dual",
+                       "time", "openOrders", "openAlgoOrders", "userTrades", "allOrders"}
+            if not (time.time() < card["expiry"] and count <= card["limits"]["max_requests"]
+                    and parts.scheme + "://" + parts.netloc == b1.URLS["rest"]
+                    and not transport.ws_interrupted and not transport.uncertain_event
+                    and (verb == "GET" and route in allowed or verb == "POST" and route == "listenKey")):
+                transport.uncertain_event = True
+                raise PermissionError("read-first scope exhausted")
+            return await request(method, url, *args, **kwargs)
+
+        transport.request = bounded
+        async with _native_session(config, transport, native_config) as state:
+            result = b1.verify_read_first(state, card)
+        b1.require(time.time() < card["expiry"] and not transport.uncertain_event
+                   and not transport.ws_interrupted, "read-first no longer valid")
+        return result
+
+    remaining = card["expiry"] - time.time()
+    b1.require(remaining > 0, "expired before entry")
+    return asyncio.run(asyncio.wait_for(observe(), timeout=remaining))
+
+
+@asynccontextmanager
+async def _native_session(config, transport, native_config):
     from nautilus_trader.adapters.binance import factories
     from nautilus_trader.adapters.binance.websocket import user, client as market_ws
     from nautilus_trader.live.node import TradingNode
@@ -194,8 +240,6 @@ async def offline_session(config):
     from nautilus_trader.config import StrategyConfig
     from nautilus_trader.trading.strategy import Strategy
 
-    fixture = json.loads(FIXTURE.read_text())
-    transport = OfflineTransport(fixture, config["symbols"])
     original_http = factories.BinanceHttpClient
 
     def http(**kwargs):
@@ -211,7 +255,7 @@ async def offline_session(config):
          patch.object(user, "WebSocketClient", transport.websocket_class()), \
          patch.object(market_ws, "WebSocketClient", transport.websocket_class()):
         try:
-            node = TradingNode(config=b1.offline_config(config), loop=asyncio.get_running_loop())
+            node = TradingNode(config=native_config, loop=asyncio.get_running_loop())
             node.add_exec_client_factory("BINANCE", factories.BinanceLiveExecClientFactory)
             node.add_data_client_factory("BINANCE", factories.BinanceLiveDataClientFactory)
             node.build()

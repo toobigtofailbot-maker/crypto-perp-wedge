@@ -36,7 +36,15 @@ order. Uncertainty prevents further submission. Synthetic position-risk
 observations include mark, notional and unrealized PnL. Funding cash, index
 and full wallet conservation require independent source evidence.
 
-Release preflight records absent B1-specific H004/D4 validation permissions and
-a qualified mixed Windows/Linux/N2 service seat. The previous full release
-failed seven shards. Fresh focused/adjacent results accompany each evidence
-return. Full release and physical B1-E acceptance remain owner-gated.
+The owner granted exact offline input validation and B1-only dual-platform
+coverage. Release evidence must preserve the original 48 parent assignments,
+all mandatory native tests and independent review. The earlier release failed
+seven shards. See the exact-head return for current validation.
+
+The B1-E consumer verifies a detached Ed25519 signature over canonical card
+bytes, an externally pinned digest and exact execution binding. The trusted
+controller must check revocation and atomically consume its nonce before
+providing a bounded DEMO transport. The read-first scenario requires flat,
+fresh, matched account and instrument observations and holds after inspection.
+Tests use ephemeral trust and injected transport. Operational trust is absent.
+A separate owner-reviewed controller and physical action grant are required.

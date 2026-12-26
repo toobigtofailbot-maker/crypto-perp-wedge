@@ -666,3 +666,10 @@ with external network access disabled. The runner uses synthetic private
 transport responses and can load SOLUSDT as a third configured instrument.
 There is no persistent proof service. End the process to discard its native
 cache. Physical account operations require the separate B1-E owner gate.
+
+B1-E read-first checks use the same native factories. The default entry refuses
+without a separately provisioned trust source. A signed card must bind the
+exact head, operator, session, account, instruments, time window and budgets.
+The controller must enforce durable single use, revocation, DEMO identity,
+transport limits and redaction. The observation path allows no order or cancel.
+The offline runner never installs operational trust.

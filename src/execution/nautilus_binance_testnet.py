@@ -50,18 +50,117 @@ def native_routes():
     return actual
 
 
-def physical_node(config, permit=None):
-    """No physical card has been installed/verified for B1. Refuse before imports or credentials.
+def _demo_authority():
+    """No operational trust anchor is installed. Never accept trust from the caller."""
+    return None
 
-    A supplied JSON/dict/string is never an owner approval. The future exact
-    physical action gate must be reviewed separately before enabling this path.
-    """
+
+def _authorize(config, permit, authority):
+    """Consume only a signed, externally pinned, single-use read-first DEMO card."""
+    import time
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    require(type(permit) is tuple and len(permit) == 2, "signed card required")
+    raw, signature = permit
+    require(type(raw) is bytes and 0 < len(raw) <= 16384 and type(signature) is bytes
+            and len(signature) == 64, "immutable card and detached signature required")
+    digest = hashlib.sha256(raw).hexdigest()
+    require(digest == authority.card_sha256, "unapproved card digest")
+    try:
+        Ed25519PublicKey.from_public_bytes(authority.public_key).verify(
+            signature, b"CPW/B1-E/DEMO/v1\0" + raw)
+    except InvalidSignature:
+        raise ValueError("invalid owner signature") from None
+    card = json.loads(raw.decode("utf-8"))
+    require(type(card) is dict and raw == json.dumps(card, sort_keys=True, separators=(",", ":"),
+            allow_nan=False).encode(), "noncanonical card")
+    binding = authority.binding
+    require(set(binding) == {"owner", "operator", "session", "head", "account", "secret_ref",
+            "instruments", "limits", "nonce", "start", "expiry", "actions"}
+            and card == {**binding, "profile": PROFILE, "routes": URLS, "native": VERSION,
+                         "trader_id": config["trader_id"], "mode": "ONE_WAY_NETTING"},
+            "owner, execution context or action mismatch")
+    require(all(type(card[k]) is str and card[k].strip() for k in ("operator", "session", "secret_ref"))
+            and card["owner"] == "Karl"
+            and re.fullmatch(r"[0-9a-f]{40}", card["head"])
+            and re.fullmatch(r"[0-9a-f]{64}", card["account"])
+            and re.fullmatch(r"[0-9a-f]{32}", card["nonce"]), "unbound identity")
+    require(card["actions"] == ["READ_FIRST"], "only initial observation is implemented")
+    instruments = card["instruments"]
+    require(type(instruments) is dict and sorted(instruments) == sorted(s + "-PERP.BINANCE" for s in config["symbols"])
+            and all(re.fullmatch(r"[0-9a-f]{64}", h) for h in instruments.values()),
+            "instrument binding mismatch")
+    limits = card["limits"]
+    require(type(limits) is dict and set(limits) == {"wallet", "max_requests", "max_weight", "max_sockets", "max_seconds",
+            "max_orders", "max_cancels", "max_notional", "max_leverage", "margin_mode"}
+            and limits["margin_mode"] == "CROSSED", "invalid limit set")
+    for key in ("max_requests", "max_weight", "max_sockets", "max_seconds", "max_leverage"):
+        require(type(limits[key]) is int and limits[key] > 0, "invalid resource budget")
+    require(all(type(limits[k]) is int and limits[k] == 0 for k in ("max_orders", "max_cancels"))
+            and decimal(limits["max_notional"]) == 0 and decimal(limits["wallet"]) > 0,
+            "read-first permits no mutations")
+    now = time.time_ns() // 1_000_000_000
+    require(type(card["start"]) is type(card["expiry"]) is int
+            and card["start"] <= now < card["expiry"]
+            and card["expiry"] - card["start"] <= limits["max_seconds"], "outside signed UTC window")
+    native_routes()
+    # The trusted service must check current revocation and atomically burn the nonce
+    # in one durable operation. A failed or ambiguous consume never gets a retry.
+    require(authority.consume(digest, card["nonce"], card["expiry"]) is True,
+            "revoked, expired or already consumed")
+    return card
+
+
+def physical_node(config, permit=None):
+    """No public trust override, credential argument, raw node return or mutation path."""
     validate_profile(config)
-    raise PermissionError("B1-E exact owner action permit not installed; " + HOLD)
+    authority = _demo_authority()
+    if authority is None:
+        raise PermissionError("B1-E exact owner action permit not installed; " + HOLD)
+    try:
+        card = _authorize(config, permit, authority)
+        # Only an independently provisioned controller may supply a bounded transport.
+        # It must enforce the window, budgets, account and GET-only policy before I/O.
+        from tools.nautilus_adapter.binance_testnet_runner import read_first
+        return read_first({"profile": PROFILE, "trader_id": card["trader_id"],
+                           "symbols": [k.removesuffix("-PERP.BINANCE") for k in card["instruments"]]},
+                          card, authority)
+    except Exception:
+        raise PermissionError("B1-E exact owner action permit refused; " + HOLD) from None
+
+
+def verify_read_first(state, card):
+    """Require a fresh, flat native snapshot before any further owner decision."""
+    cache = state.node.kernel.cache
+    require(state.synchronized and state.startup["complete_for_observation"]
+            and not state.transport.uncertain_event and not state.transport.ws_interrupted
+            and not state.transport.query_failed and not cache.orders() and not cache.positions()
+            and not any(state.startup["counts"][k] for k in ("orders", "fills", "positions")),
+            "unknown exposure or incomplete history; HOLD")
+    account, = cache.accounts()
+    require(state.transport.account_fingerprint == card["account"], "wrong DEMO account")
+    limits = card["limits"]
+    wallet = account.last_event.info
+    require(decimal(wallet["total_wallet_balance"]) == decimal(limits["wallet"])
+            == decimal(wallet["available_balance"]) and decimal(wallet["total_initial_margin"]) == 0
+            and decimal(wallet["total_maint_margin"]) == 0, "unexpected opening balance")
+    instruments = {str(i.id): hashlib.sha256(json.dumps(
+        i.info, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        for i in state.client._instrument_provider.list_all()}
+    require(instruments == card["instruments"] and set(map(str, account.leverages())) == set(instruments)
+            and all(0 < decimal(str(v)) <= limits["max_leverage"] for v in account.leverages().values())
+            and state.transport.margin_mode == limits["margin_mode"], "instrument or margin mismatch")
+    return {"decision": HOLD, "read_first": True, "new_orders": False, "resume": False}
+
 
 
 def offline_config(config):
     """Native node configuration for the transport-injected offline harness only."""
+    return _native_config(config, "B1-OFFLINE-NOT-A-CREDENTIAL", "B1-OFFLINE-NOT-A-CREDENTIAL")
+
+
+def _native_config(config, api_key, api_secret):
     validate_profile(config)
     native_routes()
     from nautilus_trader.adapters.binance.common.enums import BinanceAccountType as A, BinanceEnvironment as E
@@ -75,7 +174,7 @@ def offline_config(config):
     provider = BinanceInstrumentProviderConfig(load_ids=frozenset(
         InstrumentId.from_str(s + "-PERP.BINANCE") for s in config["symbols"]))
     common = dict(account_type=A.USDT_FUTURES, environment=E.DEMO, us=False,
-                  api_key="B1-OFFLINE-NOT-A-CREDENTIAL", api_secret="B1-OFFLINE-NOT-A-CREDENTIAL",
+                  api_key=api_key, api_secret=api_secret,
                   instrument_provider=provider)
     return TradingNodeConfig(environment=Environment.SANDBOX, trader_id=config["trader_id"],
         logging=LoggingConfig(log_level="ERROR"),

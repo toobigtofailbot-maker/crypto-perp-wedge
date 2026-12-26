@@ -227,7 +227,7 @@ def seal_packet(snapshot, repo_sha, reports, receipts, graph, budget, seconds):
     return packet
 
 
-def resume_prefix(directory, anchors, snapshot, name, repo_sha, admitted, prior, budget):
+def resume_prefix(directory, expected_anchor, snapshot, name, repo_sha, admitted, prior, budget):
     """Replay a completed prefix against the original host log before skipping inference."""
     target = Path(directory) / name
     packet_path = target / "advisory.json"
@@ -235,7 +235,7 @@ def resume_prefix(directory, anchors, snapshot, name, repo_sha, admitted, prior,
         return False
     packet = read_json(packet_path)
     anchor = packet["content_sha256"]
-    require(anchor in anchors, "RESUME_ANCHOR")
+    require(anchor == expected_anchor, "RESUME_ANCHOR")
     record = consume(packet, snapshot, repo_sha=repo_sha, admitted=admitted, clock=snapshot["as_of"],
                      prior=prior, host_observed_packet_sha256=anchor)
     require(record == read_json(target / "comparison.json") and "subscription_usage" in record, "RESUME_REPLAY")
@@ -261,7 +261,7 @@ def main():
     p.add_argument("--image", default="cpw-extreme-hermes:wp-extreme-hermes-01")
     p.add_argument("--resume-scout", nargs=2, metavar=("EVENTS", "SHA256"))
     p.add_argument("--resume-critic", nargs=2, metavar=("EVENTS", "SHA256"))
-    p.add_argument("--resume-prefix", nargs=3, metavar=("DIRECTORY", "HOST_LOG", "ORIGINAL_HEAD"))
+    p.add_argument("--resume-prefix", action="append", default=[], nargs=3, metavar=("DIRECTORY", "HOST_LOG", "ORIGINAL_HEAD"))
     args = p.parse_args()
     out = external_new(args.output)
     budget = Budget()
@@ -305,15 +305,18 @@ def main():
             "hermes": h_catalog, "tradingagents": t_catalog, "hermes_model": h_model, "tradingagents_model": t_model,
             "hermes_reasoning": h_effort, "tradingagents_reasoning": t_effort, "not_authority": True})
         repo_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        anchors = set()
-        if args.resume_prefix:
-            previous, host_log, original_head = args.resume_prefix
+        prefix = []
+        for previous, host_log, original_head in args.resume_prefix:
             check_path(host_log)
             require(Path(host_log).stat().st_size <= 1_000_000, "RESUME_LOG_BOUND")
-            anchors = set(re.findall(r"^A1 host-observed packet SHA-256: ([0-9a-f]{64})$",
-                                      Path(host_log).read_text(encoding="utf-8-sig"), re.MULTILINE))
+            anchors = re.findall(r"^A1 host-observed packet SHA-256: ([0-9a-f]{64})$",
+                                 Path(host_log).read_text(encoding="utf-8-sig"), re.MULTILINE)
             require(anchors, "RESUME_ANCHOR")
-            write_json(out / "resume-prefix.json", {"original_head": original_head, "anchors": sorted(anchors)})
+            prefix.extend((previous, original_head, anchor) for anchor in anchors)
+        require(len(prefix) <= len(batch["symbols"]) * len(batch["as_of"]), "RESUME_PREFIX_BOUND")
+        if prefix:
+            write_json(out / "resume-prefix.json", [{"original_head": head, "anchor": anchor}
+                                                    for _, head, anchor in prefix])
         for symbol in batch["symbols"]:
             for n, as_of in enumerate(batch["as_of"]):
                 start = time.monotonic()
@@ -322,15 +325,16 @@ def main():
                 s = verify_snapshot(read_json(source_dir / "snapshot.json"))
                 require(s["symbol"] == symbol and s["as_of"] == as_of and not s["synthetic"], "BATCH_IDENTITY")
                 recheck_raw(s, source_dir)
-                if args.resume_prefix and len(prior) < len(anchors):
-                    require(resume_prefix(previous, anchors, s, target.name, original_head, batch["symbols"],
+                if len(prior) < len(prefix):
+                    previous, original_head, anchor = prefix[len(prior)]
+                    require(resume_prefix(previous, anchor, s, target.name, original_head, batch["symbols"],
                                           prior, budget), "RESUME_PREFIX_GAP")
                     continue
                 target.mkdir()
                 reports, receipts = {}, {}
                 # Both specialists see the same source independently; neither sees the other's report.
                 for role in ROLES[:2]:
-                    resume = (args.resume_scout if role == ROLES[0] else args.resume_critic) if not prior else None
+                    resume = (args.resume_scout if role == ROLES[0] else args.resume_critic) if len(prior) == len(prefix) else None
                     reports[role], receipts[role] = hermes_turn(role, s, h_model, h_effort, args.home, target,
                                                                args.image, budget, resume=resume)
                 traces = []

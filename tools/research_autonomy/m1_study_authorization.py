@@ -10,8 +10,8 @@ from pydantic import Field
 
 from .envelope import canonical_json, content_hash
 from .handoff import replay_handoff, validate_handoff
-from .historical_source_gate import M1HistoricalRequest, Refused
-from .m1_source import M1_REAL_MAPPING, M1_REAL_VERSION
+from .historical_source_gate import HistoricalAttestation, HistoricalDesignation, M1ExecutionRequest, M1HistoricalRequest, Refused
+from .m1_source import M1_REAL_MAPPING, M1_REAL_ROOT, M1_REAL_VERSION
 from .models import Count, Identity, Positive, RepoSha, ScientificProtocol, Sha, StrictModel
 from .nonholdout_qualification import HexKey, NonHoldoutQualification, _code_sha, _now, _parse, _valid
 from .store import ResearchAuthorityStore
@@ -50,7 +50,9 @@ class M1StudyAuthorization(StrictModel):
 
 
 def signing_bytes(authorization: M1StudyAuthorization) -> bytes:
-    return _DOMAIN + canonical_json(
+    domain = (_DOMAIN if type(authorization) is M1StudyAuthorization
+              else b"CPW-M1-HISTORICAL-STUDY-EXECUTE-V2\x00")
+    return domain + canonical_json(
         authorization.model_dump(mode="json", exclude={"signature_hex"})
     ).encode("ascii")
 
@@ -175,3 +177,151 @@ def verify_and_consume_m1_study(
         store._audit(conn, event_id=event_id, event_type="nonholdout_read", payload=payload,
                      campaign=store._campaign(conn, contract.campaign_id))
     return event_id
+
+
+class M1StudyExecution(M1StudyAuthorization):
+    schema_version: Literal["cpw_m1_study_execute_v2"]
+    designation_id: Identity
+    qualification_sha256: Sha
+    original_evidence_sha256: Sha
+    expected_output_root: Annotated[str, Field(pattern=r"^scratch/m1/historical/(TEST_ONLY|results)/[A-Za-z0-9_-]+$")]
+
+
+class M1OwnerDesignation(HistoricalDesignation):
+    """Versioned owner control in the existing immutable custody table."""
+
+    schema_version: Literal["cpw_m1_owner_study_custody_v2"]
+    request: M1ExecutionRequest
+    owner_key: M1TrustedOwnerKey
+    authorization: M1StudyExecution
+
+
+def execution_marker(request, prepared, output_root):
+    """The signed request binds these bytes without a circular signature hash."""
+    return {
+        "mode": "M1_HISTORICAL_V2", "data_slice_identity": request.data_identity,
+        "contract_hash": request.contract_hash, "mapping_sha256": content_hash(prepared),
+        "output_root": output_root,
+        **{obj.role + "_path": obj.repo_path for obj in request.objects},
+        **{obj.role + "_sha256": obj.sha256 for obj in request.objects},
+    }
+
+
+def verify_m1_execution_scope(conn, gate, study, request, *, consumed):
+    """No token or caller-supplied key can replace a current native owner record."""
+    from .m1_source import M1StudyQualification
+    from tools.research_factory.evidence import _load_m1_preparation, _verify_m1_gate_c
+
+    if type(study) is not dict or set(study) != {
+        "authorization", "handoff", "prepared", "qualification", "original_evidence", "output_root",
+    }:
+        raise Refused("M1_SIGNED_STUDY_REQUIRED")
+    auth = _parse(M1StudyExecution, study["authorization"])
+    qualification = _parse(M1StudyQualification, study["qualification"])
+    handoff = validate_handoff(study["handoff"])
+    waves = {proposal.wave_id for proposal in handoff.proposal_records}
+    if len(waves) != 1:
+        raise Refused("M1_STUDY_WAVE_MISMATCH")
+    designation = gate._native._record(conn, auth.designation_id, "designation", M1OwnerDesignation)
+    key = designation.owner_key
+    if (designation.request != request or designation.authorization != auth
+            or request.study_authorization_id != auth.authorization_id
+            or auth.mode != qualification.mode
+            or auth.repo_sha != _code_sha() or auth.repo_sha != handoff.repo_sha):
+        raise Refused("M1_STUDY_OWNER_SCOPE")
+    if auth.mode == "TEST_ONLY":
+        if (not all(v.startswith("TEST-ONLY-") for v in (auth.authorization_id, auth.key_id, designation.record_id))
+                or designation.approval_reference != "TEST-ONLY"
+                or not all(v.startswith("FIXTURE-HISTORICAL-") for v in (request.campaign_id, request.search_id))
+                or not all(obj.repo_path.startswith(M1_REAL_ROOT + "sources/TEST_ONLY/") for obj in request.objects)
+                or not auth.expected_output_root.startswith(M1_REAL_ROOT + "TEST_ONLY/")):
+            raise Refused("M1_TEST_ONLY_SCOPE")
+    elif (any(v.startswith(("TEST-ONLY-", "FIXTURE-HISTORICAL-")) for v in (
+              auth.authorization_id, auth.key_id, designation.record_id, request.campaign_id, request.search_id))
+          or any(obj.repo_path.startswith(M1_REAL_ROOT + "sources/TEST_ONLY/") for obj in request.objects)
+          or designation.approval_reference == "TEST-ONLY"
+          or not auth.expected_output_root.startswith(M1_REAL_ROOT + "results/")):
+        raise Refused("M1_OWNER_KEY_SCOPE")
+    if auth.mode == "OWNER_CONTROLLED":
+        import subprocess
+
+        observed = subprocess.run(
+            ["git", "diff", "--no-ext-diff", "--quiet", auth.repo_sha, "--",
+             "lib/backtest.py", "research/schemas", "tools/canon_intake", "tools/data_ingestion",
+             "tools/lab_pipeline", "tools/registry", "tools/research_autonomy",
+             "tools/research_factory", "tools/research_runner", "tools/research_search"],
+            cwd=Path(__file__).resolve().parents[2], capture_output=True,
+        )
+        if observed.returncode != 0:
+            raise Refused("M1_STALE_EXECUTION_CODE")
+    _verify_signature(auth, key, _now(conn))
+    _valid(designation, _now(conn))
+    for target in (auth.authorization_id, key.key_id):
+        gate._native._unrevoked(conn, target)
+    contract = gate.store._load_contract(conn, request.search_id)
+    gate.store._search_active(conn, contract)
+    snapshot = gate.store._snapshot(conn, contract.campaign_id)
+    if snapshot.holdout.state != "unexposed" or snapshot.holdout.contaminated:
+        raise Refused("M1_STALE_LINEAGE_OR_HOLDOUT")
+    if not consumed and (snapshot.lineage_version, snapshot.lineage_sha256) != (
+        handoff.authority_lineage_version, handoff.authority_lineage_sha256,
+    ):
+        raise Refused("M1_STALE_LINEAGE_OR_HOLDOUT")
+    envelope_row = conn.execute(
+        "SELECT semantic_payload FROM research_authority.envelope_registry WHERE envelope_id=%s AND envelope_version=%s",
+        (contract.envelope_id, contract.envelope_version),
+    ).fetchone()
+    protocol = _parse(ScientificProtocol, json.loads(envelope_row["semantic_payload"])["scientific_protocol"])
+    _verify_binding(auth, request, handoff, study["prepared"], contract, protocol)
+    _load_m1_preparation(gate.root, study["prepared"], contract, request,
+                        M1_REAL_MAPPING, M1_REAL_ROOT, M1_REAL_VERSION)
+    if (content_hash(qualification.model_dump(mode="json")) != auth.qualification_sha256
+            or content_hash(study["original_evidence"]) != auth.original_evidence_sha256
+            or study["output_root"] != auth.expected_output_root
+            or request.owner_execution_marker_sha256 != content_hash(
+                execution_marker(request, study["prepared"], study["output_root"]))):
+        raise Refused("M1_STUDY_EVIDENCE_SUBSTITUTION")
+    qualification.require_source(request.source)
+    if qualification.as_of_ms > _now(conn):
+        raise Refused("M1_SOURCE_AS_OF_FUTURE")
+    _verify_m1_gate_c(gate.root, contract, request.source, study["original_evidence"], auth.mode)
+    event_id = "m1-owner-study:" + auth.authorization_id
+    payload = {"phase": "m1_historical_execute_v2", "study_sha256": content_hash(study),
+               "request_sha256": content_hash(request.model_dump(mode="json")),
+               "search_id": request.search_id, "wave_id": next(iter(waves))}
+    old = gate.store._replay(conn, event_id, "nonholdout_read", payload)
+    if bool(old) != consumed:
+        raise Refused("M1_OWNER_STUDY_ALREADY_USED" if old else "M1_STUDY_NOT_CONSUMED")
+    return auth, event_id, payload
+
+
+def authorize_m1_execution(gate, *, attestation, request, envelope, contract, repo_sha, study):
+    """A crash consumes the scope. Recovery never silently repeats a possible trial."""
+    if type(gate.store) is not ResearchAuthorityStore or study is None:
+        raise Refused("M1_SIGNED_STUDY_REQUIRED")
+    request = _parse(M1ExecutionRequest, request)
+    attestation = _parse(HistoricalAttestation, attestation)
+    study = json.loads(canonical_json(study))
+    with gate.store._transaction() as conn:
+        if conn.execute("SELECT 1 FROM research_authority.authority_audit WHERE event_id=%s",
+                        ("m1-owner-study:" + request.study_authorization_id,)).fetchone():
+            raise Refused("M1_OWNER_STUDY_ALREADY_USED")
+    replay_handoff(validate_handoff(study["handoff"]), store=gate.store, repo_root=gate.root)
+    with gate.store._transaction() as conn:
+        auth, event_id, payload = verify_m1_execution_scope(conn, gate, study, request, consumed=False)
+        if attestation.designation_id != auth.designation_id:
+            raise Refused("M1_SIGNED_DESIGNATION_SUBSTITUTION")
+        gate._durable(conn, attestation, request)
+        if conn.execute(
+            """SELECT 1 FROM research_authority.authority_audit
+               WHERE campaign_id=%s AND event_type='nonholdout_read'
+               AND normalized_payload::jsonb->'input'->>'phase'='m1_historical_execute_v2'
+               AND normalized_payload::jsonb->'input'->>'search_id'=%s
+               AND normalized_payload::jsonb->'input'->>'wave_id'=%s""",
+            (request.campaign_id, request.search_id, payload["wave_id"]),
+        ).fetchone():
+            raise Refused("M1_OWNER_STUDY_ALREADY_USED")
+        gate.store._audit(conn, event_id=event_id, event_type="nonholdout_read", payload=payload,
+                          campaign=gate.store._campaign(conn, request.campaign_id))
+    return gate._authorize_sources(attestation=attestation, request=request, envelope=envelope,
+                                    contract=contract, repo_sha=repo_sha, study=study)

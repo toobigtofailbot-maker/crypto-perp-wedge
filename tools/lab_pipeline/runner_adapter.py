@@ -95,9 +95,16 @@ def _route_before_read(spec, *, custody=None, approval_path=None, prepared_paths
         from tools.research_autonomy.m1_source import M1_REAL_ROOT
 
         if relative.startswith(M1_REAL_ROOT):
-            from tools.research_autonomy.historical_source_gate import M1_REAL_BLOCK
+            from tools.research_autonomy.historical_source_gate import HistoricalLease, M1ExecutionRequest, M1_REAL_BLOCK
 
-            raise RunnerAdapterError(M1_REAL_BLOCK)
+            if type(custody) is not HistoricalLease or type(custody.request) is not M1ExecutionRequest:
+                raise RunnerAdapterError(M1_REAL_BLOCK)
+            expected = custody._root / custody.study["prepared"]["paths"]["spec"]
+            if (Path(spec) if Path(spec).is_absolute() else REPO_ROOT / spec).absolute() != expected:
+                raise RunnerAdapterError("M1 prepared source substitution")
+            custody.require_preread([obj.repo_path for obj in custody.request.objects])
+            return {"schema_version": "cpw_m1_historical_runner_route_v2",
+                    "contract_hash": custody.request.contract_hash}
         binding = route(REPO_ROOT, _ordinary_input(spec), custody=custody)
         if approval_path is not None:
             approval_relative = _safe_repo_relative(approval_path)
@@ -1059,3 +1066,45 @@ def run_m1_fixture_adapter(*, repo_root, preparation_root, created_at_utc, hando
     }
     verify_m1_fixture_population(custody._gate, contract, prepared, report, record=True)
     return prepared, report
+
+
+def run_m1_historical_adapter(*, store, repo_root, handoff, contract, output_root, custody):
+    """Execute one exact owner scope through the existing runner and custody transaction."""
+    from tools.research_autonomy.historical_source_gate import HistoricalLease, M1ExecutionRequest
+    from tools.research_autonomy.envelope import content_hash
+    from tools.research_factory.mapper import write_once
+
+    if (type(custody) is not HistoricalLease or type(custody.request) is not M1ExecutionRequest
+            or custody._gate.store is not store or custody._root != Path(repo_root).resolve()
+            or custody.request.contract_hash != contract.contract_hash
+            or custody.study["handoff"] != handoff.model_dump(mode="json")
+            or Path(output_root).absolute() != custody._root / custody.study["output_root"]):
+        raise RunnerAdapterError("M1 native signed study binding required")
+    prepared = custody.study["prepared"]
+    cursor = custody._root
+    for part in Path(custody.study["output_root"]).parts:
+        cursor /= part
+        try:
+            attrs = cursor.lstat()
+        except FileNotFoundError:
+            break
+        if not stat.S_ISDIR(attrs.st_mode) or getattr(attrs, "st_file_attributes", 0) & 0x400:
+            raise RunnerAdapterError("M1 output directory indirection denied")
+    if (Path(output_root) / "historical_observation.json").exists():
+        raise RunnerAdapterError("M1 observation already exists")
+    report = offline_runner.run_offline_sweep(
+        *(custody._root / prepared["paths"][name] for name in ("spec", "vm", "sweep")),
+        output_dir=Path(output_root), deterministic_seed=contract.seed,
+        funding_cost_mode="on", max_workers=1, m1_custody=custody,
+    )
+    custody.verify_unchanged()
+    receipt = report["custody_receipt"]
+    # Retain the complete population, including software failures, before terminal binding.
+    report_path = write_once(Path(output_root) / "historical_observation.json", report, exclusive=True)
+    with store._transaction() as conn:
+        custody._gate._verify_commit(conn, receipt)
+        event_id = receipt["audit_event_id"] + ":m1-historical-observation"
+        store._audit(conn, event_id=event_id, event_type="nonholdout_read",
+                     payload={"phase": "m1_historical_observation_v2", "report_sha256": content_hash(report)},
+                     campaign=store._campaign(conn, contract.campaign_id))
+    return prepared, report, report_path

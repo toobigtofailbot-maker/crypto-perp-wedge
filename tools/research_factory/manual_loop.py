@@ -104,9 +104,29 @@ def manual_research_loop(
     from tools.research_autonomy.m1_source import M1_REAL_VERSION, M1_VERSION
 
     if contract.data_version == M1_REAL_VERSION:
-        from tools.research_autonomy.historical_source_gate import M1_REAL_BLOCK
+        from tools.research_autonomy.historical_source_gate import HistoricalLease, M1ExecutionRequest, M1_REAL_BLOCK
 
-        return _report(reason=M1_REAL_BLOCK, runner_calls=0)
+        if (type(custody) is not HistoricalLease or type(custody.request) is not M1ExecutionRequest
+                or any(value is not None for value in (
+                    original, execute_approval_path, ohlcv_input_path, d4_catalog_slice_path,
+                    d2_import_report_path, fold_manifest_binding, tool_context,
+                ))):
+            return _report(reason=M1_REAL_BLOCK, runner_calls=0)
+        prepared, observation, path = adapter.run_m1_historical_adapter(
+            store=store, repo_root=root, handoff=handoff, contract=contract,
+            output_root=output_root, custody=custody,
+        )
+        terminal = []
+        if observation["mode"] == "OWNER_CONTROLLED":
+            terminal = reconcile_m1_historical_run(store=store, repo_root=root, observation_path=path)
+        return _report(
+            prepared, status="research_failed" if observation["aborted"] else "research_insufficient_evidence",
+            reason="M1_TEST_ONLY" if observation["mode"] == "TEST_ONLY" else "M1_CANONICAL_CROSSING_REQUIRED",
+            runner_calls=1, scientific_denominator=prepared["scientific_denominator"],
+            historical_observation_binding=_binding(root, path),
+            terminal_commitments=terminal,
+            real_scientific_trials=observation["real_scientific_trials"],
+        )
     if contract.data_version == M1_VERSION:
         from tools.research_autonomy.historical_source_gate import HistoricalLease, M1Request
 
@@ -337,6 +357,49 @@ def manual_research_loop(
     return reconcile_manual_run(
         store=store, repo_root=root, checkpoint_path=completed, physical_run_completed=True
     )
+
+
+def reconcile_m1_historical_run(*, store, repo_root, observation_path):
+    """Bind a retained, already-run observation through the native terminal writer."""
+    receipt_path = safe_file(repo_root, observation_path.relative_to(repo_root).as_posix(), scratch=True)
+    report = json.loads(receipt_path.read_bytes())
+    if report.get("mode") != "OWNER_CONTROLLED":
+        raise EvidenceBlocked("M1 terminal binding requires owner-controlled execution")
+    receipt = report["custody_receipt"]
+    prepared = receipt["study"]["prepared"]
+    mapping_path = (repo_root / prepared["paths"]["spec"]).with_name("mapping.json")
+    commitments = []
+    for mapping in prepared["mapping"]:
+        trial_id = mapping["scientific_trial_id"]
+        prior = store.load_trial_result(trial_id, repo_root=repo_root)
+        if prior:
+            if json.loads(prior["evidence_payload"])["summary_binding"] != _binding(repo_root, receipt_path):
+                raise EvidenceBlocked("M1 prior terminal observation differs")
+            commitments.append(prior["audit_event_id"])
+            continue
+        variant = mapping["variant_id"]
+        outcomes = [
+            next(row["outcome_category"] for row in population["variant_result_rows"] if row["variant_id"] == variant)
+            for population in report["populations"].values()
+        ]
+        current = store.load_snapshot(mapping["campaign_id"])
+        protocol = store.load_scientific_protocol(mapping["search_id"])
+        payload = {key: mapping[key] for key in (
+            "campaign_id", "search_id", "contract_hash", "proposal_id",
+            "scientific_trial_id", "variant_id", "params_fingerprint",
+        )}
+        payload.update(
+            attempt_number=1, idempotency_id=receipt["audit_event_id"] + ":" + variant,
+            classification="PERFORMANCE_RESULT" if set(outcomes) <= {"successful", "failed"} else "SOFTWARE_FAILED",
+            approval_id=receipt["audit_event_id"], approval_sha256=receipt["approval_sha256"],
+            prepared_hashes=prepared["hashes"], runner_result_sha256=file_hash(receipt_path),
+            authority_lineage_version=current.lineage_version, authority_lineage_sha256=current.lineage_sha256,
+            mapping_binding=_binding(repo_root, mapping_path), summary_binding=_binding(repo_root, receipt_path),
+            fold_binding=None, fold_manifest_binding=None, fold_sha256=None, robustness_binding=None,
+            robustness_sha256=None, purge_bars=protocol["purge_bars"], embargo_bars=protocol["embargo_bars"],
+        )
+        commitments.append(store.commit_trial_result(payload, repo_root=repo_root)["audit_event_id"])
+    return commitments
 
 
 def reconcile_manual_run(

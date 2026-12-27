@@ -51,6 +51,7 @@ from .store import AuthorityConflict, ResearchAuthorityStore
 SCHEMA = "cpw_nonholdout_historical_v1"
 M1_SCHEMA = "cpw_m1_fixture_custody_v1"
 M1_REAL_SCHEMA = "cpw_m1_historical_custody_v1"
+M1_EXECUTION_SCHEMA = "cpw_m1_historical_custody_v2"
 M1_REAL_BLOCK = "BLOCKED_M1_REAL_GATE_C_SIGNATURE_AND_EXECUTE_AUTHORITY"
 M1_RECEIPT = "cpw_m1_fixture_reader_use_v1"
 M1_ROLES = ("ohlcv_input", "funding_input")
@@ -204,6 +205,11 @@ class M1HistoricalRequest(M1Request):
         return self
 
 
+class M1ExecutionRequest(M1HistoricalRequest):
+    schema_version: Literal["cpw_m1_historical_custody_v2"]
+    study_authorization_id: Identity
+
+
 class HistoricalDesignation(StrictModel):
     record_id: Identity
     approved_by: Literal["Karl"]
@@ -226,6 +232,10 @@ def _schema(value):
 
 
 def _designation_model(request):
+    if _schema(request) == M1_EXECUTION_SCHEMA:
+        from .m1_study_authorization import M1OwnerDesignation
+
+        return M1OwnerDesignation
     return M1Designation if _schema(request) == M1_SCHEMA else HistoricalDesignation
 
 
@@ -240,9 +250,10 @@ class HistoricalAttestation(StrictModel):
     signature_hex: Annotated[str, Field(pattern=r"^[0-9a-f]{128}$")]
 
 
-def signing_bytes(attestation: HistoricalAttestation, *, m1_fixture: bool = False) -> bytes:
+def signing_bytes(attestation: HistoricalAttestation, *, m1_fixture: bool = False, m1_execution: bool = False) -> bytes:
     # Domain-separated from 02J so a synthetic signature can never authorize history.
-    domain = b"CPW-M1-TEST-ONLY\x00" if m1_fixture else b"CPW-NONHOLDOUT-HISTORICAL-D3-2\x00"
+    domain = (b"CPW-M1-HISTORICAL-CUSTODY-V2\x00" if m1_execution else
+              b"CPW-M1-TEST-ONLY\x00" if m1_fixture else b"CPW-NONHOLDOUT-HISTORICAL-D3-2\x00")
     return domain + canonical_json(
         attestation.model_dump(mode="json", exclude={"signature_hex"})
     ).encode("ascii")
@@ -356,11 +367,12 @@ def _lease(chain: list[Path], storage: str):
 class HistoricalLease:
     """Nonreusable, in-memory custody of the exact designated objects for one study."""
 
-    def __init__(self, gate, root, designation, attestation, request, leases):
+    def __init__(self, gate, root, designation, attestation, request, leases, study=None):
         self._gate, self._root = gate, root
         self.designation, self.attestation, self.request = designation, attestation, request
         self._leases = leases
         self.receipt = None
+        self.study = study
 
     def __enter__(self):
         return self
@@ -390,6 +402,10 @@ class HistoricalLease:
             raise Refused(REFUSAL)
         with self._gate.store._transaction() as conn:
             self._gate._durable(conn, self.attestation, self.request)
+            if type(self.request) is M1ExecutionRequest:
+                from .m1_study_authorization import verify_m1_execution_scope
+
+                verify_m1_execution_scope(conn, self._gate, self.study, self.request, consumed=True)
         for obj in self.request.objects:
             self._identity(obj)
 
@@ -406,6 +422,19 @@ class HistoricalLease:
         receipt = self.consume_for_run(execution=execution, approval_sha256=fixture_binding_sha256)
         return [_read_handle(self._leases[role].fd) for role in M1_ROLES], receipt
 
+    def read_m1_execution(self, execution):
+        if type(self.request) is not M1ExecutionRequest:
+            raise Refused(REFUSAL)
+        from .m1_study_authorization import execution_marker
+
+        expected = execution_marker(self.request, self.study["prepared"], self.study["output_root"])
+        if execution != expected:
+            raise Refused("M1_STUDY_EXECUTION_SUBSTITUTION")
+        self.require_preread([obj.repo_path for obj in self.request.objects])
+        receipt = self.consume_for_run(execution=execution,
+                                       approval_sha256=content_hash(self.study["authorization"]))
+        return tuple(_read_handle(self._leases[role].fd) for role in M1_ROLES), receipt
+
     def consume_for_run(self, *, execution, approval_sha256: str) -> dict:
         """After the fresh Karl marker and before the runner: durable recheck, single use."""
         if self.receipt is not None:
@@ -415,7 +444,8 @@ class HistoricalLease:
                 raise Refused(REFUSAL)
         if execution.get("data_slice_identity") != self.request.data_identity:
             raise Refused(REFUSAL)
-        self.verify_unchanged()
+        if type(self.request) is not M1ExecutionRequest:
+            self.verify_unchanged()
         payload = {
             "phase": "historical_runner_use",
             "request_sha256": self.attestation.request_sha256,
@@ -427,6 +457,11 @@ class HistoricalLease:
         try:
             with self._gate.store._transaction() as conn:
                 self._gate._durable(conn, self.attestation, self.request)
+                if type(self.request) is M1ExecutionRequest:
+                    from .m1_study_authorization import verify_m1_execution_scope
+
+                    verify_m1_execution_scope(conn, self._gate, self.study, self.request, consumed=True)
+                    self.verify_unchanged()
                 if conn.execute("SELECT 1 FROM research_authority.authority_audit WHERE event_id=%s",
                                 (event_id,)).fetchone():
                     raise Refused("ATTESTATION_ALREADY_USED")
@@ -450,6 +485,8 @@ class HistoricalLease:
         }
         if type(self.request) is M1Request:
             self.receipt["test_only"] = True
+        if type(self.request) is M1ExecutionRequest:
+            self.receipt.update(schema_version="cpw_m1_historical_reader_use_v2", study=self.study)
         return dict(self.receipt)
 
 
@@ -509,34 +546,52 @@ class HistoricalSourceGate:
                 or content_hash(request.model_dump(mode="json")) != attestation.request_sha256):
             raise Refused("ATTESTATION_BINDING")
         m1 = type(request) is M1Request
+        if type(request) is M1ExecutionRequest:
+            test_only = designation.authorization.mode == "TEST_ONLY"
+            if (test_only != (custodian.approval_reference == "TEST-ONLY")
+                    or any(value.startswith("TEST-ONLY-") != test_only
+                           for value in (custodian.record_id, attestation.attestation_id))):
+                raise Refused("M1_CUSTODIAN_MODE_SCOPE")
         if m1 and (custodian.approval_reference != "TEST-ONLY" or not all(
             value.startswith("TEST-ONLY-") for value in (custodian.record_id, designation.record_id,
                                                         attestation.attestation_id)
         )):
             raise Refused("M1_TEST_ONLY_CUSTODY_REQUIRED")
-        if m1:
+        if m1 or type(request) is M1ExecutionRequest:
             self.store._search_active(conn, contract)
         Ed25519PublicKey.from_public_bytes(bytes.fromhex(custodian.public_key_hex)).verify(
-            bytes.fromhex(attestation.signature_hex), signing_bytes(attestation, m1_fixture=m1))
+            bytes.fromhex(attestation.signature_hex), signing_bytes(
+                attestation, m1_fixture=m1, m1_execution=type(request) is M1ExecutionRequest))
         now = _now(conn)
         for record in (designation, custodian, attestation):
             _valid(record, now)
         return designation
 
-    def authorize(self, *, attestation, request, envelope, contract, repo_sha: str) -> HistoricalLease:
+    def authorize(self, *, attestation, request, envelope, contract, repo_sha: str, study=None) -> HistoricalLease:
+        if _schema(request) == M1_EXECUTION_SCHEMA:
+            from .m1_study_authorization import authorize_m1_execution
+
+            return authorize_m1_execution(self, attestation=attestation, request=request, envelope=envelope,
+                                          contract=contract, repo_sha=repo_sha, study=study)
+        return self._authorize_sources(attestation=attestation, request=request, envelope=envelope,
+                                       contract=contract, repo_sha=repo_sha)
+
+    def _authorize_sources(self, *, attestation, request, envelope, contract, repo_sha, study=None):
         """Custodial integrity read only: verifies and leases bytes; grants no runner use."""
         leases = {}
         try:
-            if _schema(request) == M1_REAL_SCHEMA or getattr(contract, "data_version", None) == M1_REAL_VERSION:
+            real = _schema(request) == M1_EXECUTION_SCHEMA and study is not None
+            if not real and (_schema(request) == M1_REAL_SCHEMA or getattr(contract, "data_version", None) == M1_REAL_VERSION):
                 _parse(M1HistoricalRequest, request)
                 # The committed Gate C write audit does not verify a historical study signature.
                 raise Refused(M1_REAL_BLOCK)
             attestation = _parse(HistoricalAttestation, attestation)
             m1 = _schema(request) == M1_SCHEMA
-            request = _parse(M1Request if m1 else HistoricalRequest, request)
-            if (contract.data_version == M1_VERSION) != m1:
+            request = _parse(M1ExecutionRequest if real else M1Request if m1 else HistoricalRequest, request)
+            if ((contract.data_version == M1_VERSION) != m1
+                    or (contract.data_version == M1_REAL_VERSION) != real):
                 raise Refused("STUDY_BINDING")
-            if m1:
+            if m1 or real:
                 if type(self.store) is not ResearchAuthorityStore:
                     raise Refused(REFUSAL)
                 request.source.require_partition(contract.split_protocol)
@@ -554,12 +609,16 @@ class HistoricalSourceGate:
                                         contract.data_version, contract.repo_sha,
                                         contract.split_protocol.final_holdout_ref):
                 raise Refused("STUDY_BINDING")
-            if m1 and (request.instrument not in envelope.surface.instruments
+            if (m1 or real) and (request.instrument not in envelope.surface.instruments
                        or request.timeframe not in envelope.surface.timeframes):
                 raise Refused("CODE_ENVELOPE_BINDING")
             with self.store._transaction() as conn:
                 self.store._active_envelope(conn, envelope)
                 designation = self._durable(conn, attestation, request)
+                if real:
+                    from .m1_study_authorization import verify_m1_execution_scope
+
+                    verify_m1_execution_scope(conn, self, study, request, consumed=True)
                 horizon = (protocol.purge_bars + protocol.embargo_bars) * CADENCE[request.timeframe]
                 window = request.effective_window
                 if any(window.start_ms - horizon < h.end_ms and h.start_ms < window.end_ms + horizon
@@ -573,9 +632,15 @@ class HistoricalSourceGate:
             # Pin every object before reading any byte, then hash through the leased handles.
             for obj in request.objects:
                 leases[obj.role] = _lease(_components(self.root, obj.repo_path), request.storage)
-            lease = HistoricalLease(self, self.root, designation, attestation, request, leases)
-            lease.verify_unchanged()
-            if m1:
+            lease = HistoricalLease(self, self.root, designation, attestation, request, leases, study)
+            if real:
+                with self.store._transaction() as conn:
+                    self._durable(conn, attestation, request)
+                    verify_m1_execution_scope(conn, self, study, request, consumed=True)
+                    lease.verify_unchanged()
+            else:
+                lease.verify_unchanged()
+            if m1 or real:
                 return lease
             catalog = json.loads(_read_handle(leases["d4_catalog_slice"].fd))
             if (catalog.get("slice_identity", {}).get("data_slice_identity") != request.data_identity
@@ -612,7 +677,7 @@ class HistoricalSourceGate:
                 return self._verify_commit(_transaction[1], receipt)
             with self.store._transaction() as conn:
                 request = self._verify_commit(conn, receipt)
-                if type(request) is M1Request:
+                if type(request) in (M1Request, M1ExecutionRequest):
                     return request
         except Refused:
             raise
@@ -652,7 +717,12 @@ class HistoricalSourceGate:
                 or used["approval_sha256"] != receipt["approval_sha256"]
                 or attestation.attestation_id != receipt["attestation_id"]):
             raise Refused(REVOKED)
-        model = M1Designation if receipt.get("schema_version") == M1_RECEIPT else HistoricalDesignation
+        if receipt.get("schema_version") == "cpw_m1_historical_reader_use_v2":
+            from .m1_study_authorization import M1OwnerDesignation, verify_m1_execution_scope
+
+            model = M1OwnerDesignation
+        else:
+            model = M1Designation if receipt.get("schema_version") == M1_RECEIPT else HistoricalDesignation
         designation = self._native._record(conn, attestation.designation_id, "designation", model)
         if model is M1Designation and (
                 used["phase"] != "historical_runner_use"
@@ -662,6 +732,12 @@ class HistoricalSourceGate:
                 or receipt.get("test_only") is not True):
             raise Refused(REVOKED)
         self._durable(conn, attestation, designation.request)
+        if type(designation.request) is M1ExecutionRequest:
+            verify_m1_execution_scope(conn, self, receipt["study"], designation.request, consumed=True)
+            if (used["phase"] != "historical_runner_use"
+                    or used["request_sha256"] != receipt["request_sha256"]
+                    or receipt["approval_sha256"] != content_hash(receipt["study"]["authorization"])):
+                raise Refused(REVOKED)
         if (receipt.get("designation_id") != designation.record_id
                 or receipt.get("campaign_id") != designation.request.campaign_id
                 or receipt.get("request_sha256") != attestation.request_sha256):

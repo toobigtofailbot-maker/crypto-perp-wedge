@@ -18,6 +18,7 @@ from tools.registry.validate_strategy_specs import validate_strategy_specs
 
 
 WRITER_VERSION = "gate_c_strategy_spec_writer_v2"
+M1_APPROVAL_VERSION = "gate_c_strategy_spec_approval_m1_v2"
 LOCKED_TIMEFRAMES = frozenset({"15m", "30m", "1h", "4h", "1d"})
 CANONICAL_DIR = Path("research/strategy_specs")
 AUDIT_PATH = Path("research/canonical_crossing_audit/strategy_spec_writes.jsonl")
@@ -165,17 +166,52 @@ def _validate_eligibility(
         raise GateCWriteError("eligibility report non-authority flags are inconsistent")
 
 
-def _independent_checks(spec: Mapping[str, Any], target: str, refs: Mapping[str, tuple[str, str, Path, bytes]], approval_id: str) -> None:
+def m1_approval_scope(gate: Mapping[str, Any]) -> dict | None:
+    """An explicit additive grammar. Legacy approvals retain their BTC-only meaning."""
+    if gate.get("schema_version") == "gate_c_strategy_spec_approval_v1":
+        if "m1_scope" in gate:
+            raise GateCWriteError("legacy Gate C approval cannot carry M1 scope")
+        return None
+    scope = gate.get("m1_scope")
+    if (gate.get("schema_version") != M1_APPROVAL_VERSION or not isinstance(scope, dict)
+            or set(scope) != {"package", "instrument", "timeframe", "venue", "market_type", "mode"}
+            or scope["package"] != "CPW-EDGEPATH-A2-M1-ETH-FIRST-REAL-SCIENCE-01"
+            or not isinstance(scope["instrument"], str)
+            or re.fullmatch(r"[A-Z0-9]+USDT", scope["instrument"]) is None
+            or len(scope["instrument"]) > 30 or scope["timeframe"] not in {"15m", "1h"}
+            or scope["mode"] not in {"TEST_ONLY", "OWNER_CONTROLLED"}
+            or (scope["venue"], scope["market_type"]) != ("Binance USDT-M", "perpetual")):
+        raise GateCWriteError("exact versioned M1 Gate C scope required")
+    return dict(scope)
+
+
+def validate_approval_scope(gate: Mapping[str, Any]) -> dict | None:
+    scope = m1_approval_scope(gate)
+    required = {"schema_version": M1_APPROVAL_VERSION if scope else "gate_c_strategy_spec_approval_v1", "approved_by": "Karl", "approval_scope": "one_append_only_canonical_strategy_spec_write", "content_reviewed": True, "authorizes_canonical_write": True, "append_only": True, "authorizes_queue": False, "authorizes_execution": False, "authorizes_candidate_lifecycle": False, "authorizes_promotion_readiness": False, "authorizes_paper_live_runtime": False, "authorizes_scheduler_autonomy": False, "authorizes_notifications": False, "exact_content_and_target_only": True}
+    for field, expected in required.items():
+        if gate.get(field) != expected:
+            raise GateCWriteError(f"Gate C {field} must equal {expected!r}")
+    return scope
+
+
+def _independent_checks(spec: Mapping[str, Any], target: str, refs: Mapping[str, tuple[str, str, Path, bytes]], approval_id: str, *, m1_scope=None) -> None:
     spec_id = spec.get("strategy_spec_id")
     if target != f"research/strategy_specs/{spec_id}.strategy_spec.json":
         raise GateCWriteError("target path does not match the Strategy Spec identifier")
     instruments = spec.get("instruments")
-    if not isinstance(instruments, dict) or instruments.get("symbols") != ["BTCUSDT"] or instruments.get("instrument_family") != "crypto_perp" or instruments.get("market_type") != "perpetual":
+    symbol = "BTCUSDT" if m1_scope is None else m1_scope["instrument"]
+    if not isinstance(instruments, dict) or instruments.get("symbols") != [symbol] or instruments.get("instrument_family") != "crypto_perp" or instruments.get("market_type") != "perpetual":
         raise GateCWriteError("Strategy Spec market must be exactly BTCUSDT crypto perpetual")
     directions = instruments.get("directions_allowed")
     if not isinstance(directions, list) or not directions or not set(directions) <= {"long", "short"}:
         raise GateCWriteError("Strategy Spec directions must be bounded")
     timeframe = spec.get("timeframe_and_data")
+    if m1_scope is not None and (not isinstance(timeframe, dict) or
+        timeframe.get("primary_timeframe") != m1_scope["timeframe"]
+        or timeframe.get("confirmation_timeframes")
+        or instruments.get("venue_assumption") != "Binance USDT-M perpetual"
+    ):
+        raise GateCWriteError("Strategy Spec differs from exact M1 venue or clock scope")
     if not isinstance(timeframe, dict) or timeframe.get("primary_timeframe") not in LOCKED_TIMEFRAMES or not set(timeframe.get("confirmation_timeframes", [])) <= LOCKED_TIMEFRAMES:
         raise GateCWriteError("Strategy Spec timeframe is outside the locked set")
     parameters = spec.get("free_parameters")
@@ -254,10 +290,7 @@ def write_approved_strategy_spec(*, repo_root: Path, proposed_content_path: Path
     repo_root = repo_root.resolve()
     spec, proposed_raw = _load_object(proposed_content_path.resolve(), "proposed Strategy Spec")
     gate, gate_raw = _load_object(gate_c_path.resolve(), "Gate C record")
-    required_exact = {"schema_version": "gate_c_strategy_spec_approval_v1", "approved_by": "Karl", "approval_scope": "one_append_only_canonical_strategy_spec_write", "content_reviewed": True, "authorizes_canonical_write": True, "append_only": True, "authorizes_queue": False, "authorizes_execution": False, "authorizes_candidate_lifecycle": False, "authorizes_promotion_readiness": False, "authorizes_paper_live_runtime": False, "authorizes_scheduler_autonomy": False, "authorizes_notifications": False, "exact_content_and_target_only": True}
-    for field, expected in required_exact.items():
-        if gate.get(field) != expected:
-            raise GateCWriteError(f"Gate C {field} must equal {expected!r}")
+    m1_scope = validate_approval_scope(gate)
     approval_id, draft_id = gate.get("approval_id"), gate.get("source_draft_id")
     if not isinstance(approval_id, str) or not approval_id.strip() or not isinstance(gate.get("approved_at"), str) or not gate["approved_at"].strip() or not isinstance(draft_id, str):
         raise GateCWriteError("Gate C approval identity, timestamp, and source draft ID are required")
@@ -283,7 +316,7 @@ def write_approved_strategy_spec(*, repo_root: Path, proposed_content_path: Path
     _validate_draft(draft, refs["source_draft"][0], draft_id, gate.get("source_hashes"))
     review_summary = _validate_reviews(refs["review_trail"][3], draft_id)
     _validate_eligibility(eligibility, draft_id, refs, review_summary)
-    _independent_checks(spec, target_value, refs, approval_id)
+    _independent_checks(spec, target_value, refs, approval_id, m1_scope=m1_scope)
     _validate_candidate(repo_root, target, proposed_raw)
     audit_path = (repo_root / AUDIT_PATH).resolve()
     if audit_path.is_symlink():
@@ -291,6 +324,8 @@ def write_approved_strategy_spec(*, repo_root: Path, proposed_content_path: Path
     audit_path.parent.mkdir(parents=True, exist_ok=True)
     timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     record = {"schema_version": "gate_c_strategy_spec_write_audit_v1", "approval_id": approval_id, "approval_record_sha256": _digest(gate_raw), "approved_by": "Karl", "approved_at": gate["approved_at"], "written_at": timestamp, "writer_version": WRITER_VERSION, "strategy_spec_id": spec["strategy_spec_id"], "source_draft_id": draft_id, "source_hashes": gate["source_hashes"], "canonical_target_path": target_value, "approved_content_sha256": content_hash, "source_draft": {"path": refs["source_draft"][0], "sha256": refs["source_draft"][1]}, "review_trail": {"path": refs["review_trail"][0], "sha256": refs["review_trail"][1]}, "eligibility_report": {"path": refs["eligibility_report"][0], "sha256": refs["eligibility_report"][1], "advisory_only": True}, "validation_outcome": "passed_before_write", "no_queue_candidate_runtime_outputs": True}
+    if m1_scope is not None:
+        record.update(approval_schema_version=M1_APPROVAL_VERSION, m1_scope=m1_scope)
     line = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
     with _crossing_lock(repo_root) as lock_state:
         prior = _read_audit(audit_path)

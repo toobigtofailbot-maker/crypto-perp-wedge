@@ -191,39 +191,63 @@ async def offline_session(config):
         yield state
 
 
-def read_first(config, card, authority):
-    """Only a trusted, bounded controller can provide a DEMO transport after consumption."""
+def read_first(config, permit):
+    """Enforce the gate even when invoked directly through the runner."""
+    b1.validate_profile(config)
+    authority = b1._demo_authority()
+    if authority is None:
+        raise PermissionError("B1-E exact owner action permit not installed; " + b1.HOLD)
+    card = b1._authorize(config, permit, authority)
+    config = {"profile": b1.PROFILE, "trader_id": card["trader_id"],
+              "symbols": [k.removesuffix("-PERP.BINANCE") for k in card["instruments"]]}
+
     async def observe():
         transport, credentials = authority.open_read_only(card)
         b1.require(type(credentials) is tuple and len(credentials) == 2
                    and all(type(v) is str and v for v in credentials), "missing DEMO binding")
+        b1.require(transport.account_fingerprint == card["account"], "wrong DEMO account")
         native_config = b1._native_config(config, *credentials)
-        # The upstream client needs a listen key for the observation stream. No
-        # order, cancel, alternate host, reconnect or extra request is permitted.
         request = transport.request
-        count = 0
+        socket_class = transport.websocket_class()
+        limits = card["limits"]
+        count = weight = sockets = 0
 
-        async def bounded(method, url, *args, **kwargs):
-            nonlocal count
-            count += 1
-            parts = urlsplit(url)
-            verb = str(method).rsplit(".", 1)[-1].upper()
-            route = parts.path.rsplit("/", 1)[-1]
-            allowed = {"exchangeInfo", "account", "positionRisk", "symbolConfig", "dual",
-                       "time", "openOrders", "openAlgoOrders", "userTrades", "allOrders"}
-            if not (time.time() < card["expiry"] and count <= card["limits"]["max_requests"]
-                    and parts.scheme + "://" + parts.netloc == b1.URLS["rest"]
+        def admit(ok):
+            if not (ok and card["start"] <= time.time() < card["expiry"]
                     and not transport.ws_interrupted and not transport.uncertain_event
-                    and (verb == "GET" and route in allowed or verb == "POST" and route == "listenKey")):
+                    and not transport.query_failed):
                 transport.uncertain_event = True
                 raise PermissionError("read-first scope exhausted")
+
+        async def bounded(method, url, *args, **kwargs):
+            nonlocal count, weight
+            parts = urlsplit(url)
+            verb = str(method).rsplit(".", 1)[-1].upper()
+            charge = card["weights"].get(parts.path)
+            admit(parts.scheme + "://" + parts.netloc == b1.URLS["rest"] and not parts.fragment
+                  and (verb == "GET" and parts.path in b1.READ_PATHS
+                       or verb == "POST" and parts.path == b1.LISTEN_KEY)
+                  and count < limits["max_requests"] and charge is not None
+                  and weight + charge <= limits["max_weight"])
+            count += 1
+            weight += charge
             return await request(method, url, *args, **kwargs)
 
+        class BoundedSocket:
+            @staticmethod
+            async def connect(loop_, config, handler, **kwargs):
+                nonlocal sockets
+                parts = urlsplit(config.url)
+                admit(parts.scheme + "://" + parts.netloc == b1.URLS["stream"]
+                      and not parts.fragment and sockets < limits["max_sockets"] and sockets == 0)
+                sockets += 1
+                return await socket_class.connect(loop_, config, handler, **kwargs)
+
         transport.request = bounded
+        transport.websocket_class = lambda: BoundedSocket
         async with _native_session(config, transport, native_config) as state:
             result = b1.verify_read_first(state, card)
-        b1.require(time.time() < card["expiry"] and not transport.uncertain_event
-                   and not transport.ws_interrupted, "read-first no longer valid")
+        admit(sockets == 1 and transport.socket.is_closed())
         return result
 
     remaining = card["expiry"] - time.time()

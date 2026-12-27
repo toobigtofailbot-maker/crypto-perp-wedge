@@ -48,3 +48,12 @@ providing a bounded DEMO transport. The read-first scenario requires flat,
 fresh, matched account and instrument observations and holds after inspection.
 Tests use ephemeral trust and injected transport. Operational trust is absent.
 A separate owner-reviewed controller and physical action grant are required.
+
+B1-E read-first admission checks the clean running Git HEAD and both executable
+source files. The trusted controller must independently identify the operator,
+session, account and isolated DEMO secret reference before atomic consumption.
+Each exact REST path has a signed weight. Admission checks path, method,
+deadline, request and weight budgets and a single socket before forwarding.
+The native listen-key POST is the only permitted write-shaped request. The
+session must close the socket and return HOLD. The operational controller is
+unprovisioned. Fixture weights and test trust have no operational authority.

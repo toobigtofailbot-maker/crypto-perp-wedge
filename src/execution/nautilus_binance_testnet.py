@@ -55,6 +55,29 @@ def _demo_authority():
     return None
 
 
+def _runtime_head():
+    """Check the running source tree independently of the signed card."""
+    from pathlib import Path
+    import subprocess
+    root = Path(__file__).resolve().parents[2]
+    def git(*args):
+        return subprocess.check_output(["git", "--no-optional-locks", *args], cwd=root, timeout=5)
+    head = git("rev-parse", "HEAD").decode().strip()
+    require(not git("status", "--porcelain", "--untracked-files=all"), "unclean executable tree")
+    for path in (Path(__file__).resolve(), root / "tools/nautilus_adapter/binance_testnet_runner.py"):
+        require(path.read_bytes() == git("show", head + ":" + path.relative_to(root).as_posix()),
+                "executable source differs from HEAD")
+    return head
+
+
+READ_PATHS = frozenset({
+    "/fapi/v1/exchangeInfo", "/fapi/v1/time", "/fapi/v2/account", "/fapi/v3/positionRisk",
+    "/fapi/v1/symbolConfig", "/fapi/v1/positionSide/dual", "/fapi/v1/openOrders",
+    "/fapi/v1/openAlgoOrders", "/fapi/v1/userTrades", "/fapi/v1/allOrders",
+})
+LISTEN_KEY = "/fapi/v1/listenKey"
+
+
 def _authorize(config, permit, authority):
     """Consume only a signed, externally pinned, single-use read-first DEMO card."""
     import time
@@ -77,7 +100,7 @@ def _authorize(config, permit, authority):
             allow_nan=False).encode(), "noncanonical card")
     binding = authority.binding
     require(set(binding) == {"owner", "operator", "session", "head", "account", "secret_ref",
-            "instruments", "limits", "nonce", "start", "expiry", "actions"}
+            "instruments", "limits", "nonce", "start", "expiry", "actions", "weights"}
             and card == {**binding, "profile": PROFILE, "routes": URLS, "native": VERSION,
                          "trader_id": config["trader_id"], "mode": "ONE_WAY_NETTING"},
             "owner, execution context or action mismatch")
@@ -104,6 +127,12 @@ def _authorize(config, permit, authority):
     require(type(card["start"]) is type(card["expiry"]) is int
             and card["start"] <= now < card["expiry"]
             and card["expiry"] - card["start"] <= limits["max_seconds"], "outside signed UTC window")
+    weights = card["weights"]
+    require(type(weights) is dict and set(weights) == READ_PATHS | {LISTEN_KEY}
+            and all(type(v) is int and v > 0 for v in weights.values()), "unbound request weights")
+    require(card["head"] == _runtime_head(), "wrong running HEAD")
+    require(authority.runtime_identity() == {k: card[k] for k in
+            ("operator", "session", "account", "secret_ref")}, "operator or account binding mismatch")
     native_routes()
     # The trusted service must check current revocation and atomically burn the nonce
     # in one durable operation. A failed or ambiguous consume never gets a retry.
@@ -115,17 +144,9 @@ def _authorize(config, permit, authority):
 def physical_node(config, permit=None):
     """No public trust override, credential argument, raw node return or mutation path."""
     validate_profile(config)
-    authority = _demo_authority()
-    if authority is None:
-        raise PermissionError("B1-E exact owner action permit not installed; " + HOLD)
+    from tools.nautilus_adapter.binance_testnet_runner import read_first
     try:
-        card = _authorize(config, permit, authority)
-        # Only an independently provisioned controller may supply a bounded transport.
-        # It must enforce the window, budgets, account and GET-only policy before I/O.
-        from tools.nautilus_adapter.binance_testnet_runner import read_first
-        return read_first({"profile": PROFILE, "trader_id": card["trader_id"],
-                           "symbols": [k.removesuffix("-PERP.BINANCE") for k in card["instruments"]]},
-                          card, authority)
+        return read_first(config, permit)
     except Exception:
         raise PermissionError("B1-E exact owner action permit refused; " + HOLD) from None
 

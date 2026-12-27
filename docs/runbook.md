@@ -673,3 +673,12 @@ exact head, operator, session, account, instruments, time window and budgets.
 The controller must enforce durable single use, revocation, DEMO identity,
 transport limits and redaction. The observation path allows no order or cancel.
 The offline runner never installs operational trust.
+
+B1-E read-first admission checks the clean running Git HEAD and both executable
+source files. The trusted controller must independently identify the operator,
+session, account and isolated DEMO secret reference before atomic consumption.
+Each exact REST path has a signed weight. Admission checks path, method,
+deadline, request and weight budgets and a single socket before forwarding.
+The native listen-key POST is the only permitted write-shaped request. The
+session must close the socket and return HOLD. The operational controller is
+unprovisioned. Fixture weights and test trust have no operational authority.

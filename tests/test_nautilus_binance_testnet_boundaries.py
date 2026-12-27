@@ -398,11 +398,14 @@ def demo_gate(monkeypatch):
 
     key = Ed25519PrivateKey.generate()
     now = int(time.time())
+    # Unit tests isolate source provenance. The real probe is exercised on the clean checkout.
+    monkeypatch.setattr(b1, "_runtime_head", lambda: "a" * 40)
     binding = dict(owner="Karl", operator="TEST_ONLY", session="TEST_ONLY", head="a" * 40,
         account="b" * 64, secret_ref="TEST_ONLY", instruments=asyncio.run(instruments()),
         limits=dict(wallet="1000", max_requests=30, max_weight=100, max_sockets=1, max_seconds=120,
                     max_orders=0, max_cancels=0, max_notional="0", max_leverage=1, margin_mode="CROSSED"),
-        nonce="c" * 32, start=now - 1, expiry=now + 60, actions=["READ_FIRST"])
+        nonce="c" * 32, start=now - 1, expiry=now + 60, actions=["READ_FIRST"],
+        weights={path: 1 for path in b1.READ_PATHS | {b1.LISTEN_KEY}})
     calls, burned, lock = [], set(), Lock()
 
     def consume(digest, nonce, expiry):
@@ -421,6 +424,8 @@ def demo_gate(monkeypatch):
 
     authority = SimpleNamespace(public_key=key.public_key().public_bytes_raw(), binding=binding,
         consume=consume, revoked=False, open_read_only=open_read_only, account=binding["account"])
+    runtime = {k: binding[k] for k in ("operator", "session", "account", "secret_ref")}
+    authority.runtime_identity = lambda: runtime
     monkeypatch.setattr(b1, "_demo_authority", lambda: authority)
 
     def signed(**changes):
@@ -536,4 +541,55 @@ def test_demo_atomic_replay_race(demo_gate):
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert sum(pool.map(lambda _: check(), range(8))) == 1
+    assert not calls
+
+
+@pytest.mark.parametrize("field", ["head", "operator", "session", "account", "secret_ref"])
+def test_demo_signed_binding_must_match_running_context(demo_gate, field):
+    authority, signed, calls = demo_gate
+    authority.binding[field] = "d" * (40 if field == "head" else 64)
+    with pytest.raises(PermissionError):
+        b1.physical_node(CONFIG, signed())
+    assert not calls
+
+
+def test_demo_rejects_incomplete_weights_before_consumption(demo_gate):
+    authority, signed, calls = demo_gate
+    authority.binding["weights"].pop(b1.LISTEN_KEY)
+    with pytest.raises(PermissionError):
+        b1.physical_node(CONFIG, signed())
+    assert not calls
+
+
+def test_demo_weight_budget_blocks_before_private_account(demo_gate):
+    authority, signed, calls = demo_gate
+    authority.binding["limits"]["max_weight"] = 1
+    with pytest.raises(PermissionError):
+        b1.physical_node(CONFIG, signed())
+    assert [r["route"] for r in calls[0].requests] == ["exchangeInfo"]
+
+
+def test_demo_rejects_second_socket_and_alternate_path(demo_gate):
+    from types import SimpleNamespace
+    _, signed, calls = demo_gate
+    b1.physical_node(CONFIG, signed())
+    transport = calls[0]
+    config = SimpleNamespace(url=b1.URLS["stream"] + "/ws")
+    with pytest.raises(PermissionError):
+        asyncio.run(transport.websocket_class().connect(None, config, None))
+    assert len(transport.ws) == 1
+    with pytest.raises(PermissionError):
+        asyncio.run(transport.request("GET", b1.URLS["rest"] + "/other/account"))
+    assert transport.uncertain_event
+
+
+def test_direct_read_first_has_no_trust_argument(demo_gate, monkeypatch):
+    from tools.nautilus_adapter.binance_testnet_runner import read_first
+    authority, signed, calls = demo_gate
+    permit = signed()
+    monkeypatch.setattr(b1, "_demo_authority", lambda: None)
+    with pytest.raises(PermissionError):
+        read_first(CONFIG, permit)
+    with pytest.raises(TypeError):
+        read_first(CONFIG, permit, authority)
     assert not calls

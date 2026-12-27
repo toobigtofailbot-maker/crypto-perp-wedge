@@ -101,6 +101,7 @@ class M1HistoricalIntent(M1Intent):
 
 class M1HistoricalCosts(M1Costs):
     qualification: Literal["HISTORICAL_EVIDENCE_REQUIRED"]
+    funding_notional: Literal["entry_price", "exchange_settlement_mark"]
     fee_epoch: Interval
     fee_schedule_sha256: Sha
     slippage_model_sha256: Sha
@@ -145,6 +146,79 @@ class M1HistoricalSource(M1Source):
         if (self.out_of_sample.start_ms - self.in_sample.end_ms
                 < (protocol.purge_bars + protocol.embargo_bars) * step):
             raise ValueError("M1 historical source split violates frozen purge/embargo")
+
+
+class M1StudyQualification(StrictModel):
+    """Owner-attested source evidence, cryptographically bound by A2 study scope."""
+
+    schema_version: Literal["cpw_m1_source_qualification_v2"]
+    mode: Literal["TEST_ONLY", "OWNER_CONTROLLED"]
+    source_identity: Identity
+    provider: Literal["BINANCE_PUBLIC_REST", "BINANCE_VISION"]
+    analysis_use: Literal["noncommercial_research", "commercially_licensed_research"]
+    commercial_license_sha256: Sha | None
+    as_of_ms: Annotated[int, Field(gt=0)]
+    documents: dict[str, Annotated[str, Field(min_length=1, max_length=4_194_304)]]
+
+    def require_source(self, source):
+        import hashlib
+
+        expected = {
+            "provenance": source.provenance_sha256,
+            "epoch": source.epoch_evidence_sha256,
+            "terms": source.terms_evidence_sha256,
+            "fees": source.costs.fee_schedule_sha256,
+            "slippage": source.costs.slippage_model_sha256,
+            "funding": source.costs.funding_notional_approval_sha256,
+        }
+        if self.analysis_use == "commercially_licensed_research":
+            if self.commercial_license_sha256 is None:
+                raise ValueError("commercial source license evidence required")
+            expected["commercial_license"] = self.commercial_license_sha256
+        if (self.source_identity != source.identity or set(self.documents) != set(expected)
+                or (self.analysis_use == "noncommercial_research" and self.commercial_license_sha256 is not None)
+                or self.as_of_ms < source.effective_window.end_ms
+                or source.costs.funding_notional != "exchange_settlement_mark"
+                or any("sha256:" + hashlib.sha256(self.documents[k].encode()).hexdigest() != v
+                       for k, v in expected.items())):
+            raise ValueError("M1 exact qualified source, costs and evidence required")
+        if self.mode == "OWNER_CONTROLLED":
+            manifest = exact_json(self.documents["provenance"])
+            try:
+                streams = manifest["symbols"][source.instrument]["streams"]
+                for key in (source.timeframe, "funding"):
+                    identity = streams[key]
+                    originals = identity["original_objects"]
+                    if (not isinstance(originals, list) or not originals
+                            or any(not isinstance(obj.get("url"), str)
+                                   or not obj["url"].startswith((
+                                       "https://fapi.binance.com/fapi/" if key == "funding" or self.provider == "BINANCE_PUBLIC_REST"
+                                       else "https://data.binance.vision/data/futures/um/",
+                                   ))
+                                   or type(obj.get("bytes")) is not int or obj["bytes"] <= 0
+                                   or not isinstance(obj.get("sha256"), str)
+                                   or len(obj["sha256"]) != 64
+                                   or any(c not in "0123456789abcdef" for c in obj["sha256"])
+                                   for obj in originals)):
+                        raise ValueError("invalid original source")
+            except (AttributeError, KeyError, TypeError, ValueError):
+                raise ValueError("owner-verified original Binance source lineage required") from None
+        epoch, fees, slippage, funding = (exact_json(self.documents[k]) for k in
+                                          ("epoch", "fees", "slippage", "funding"))
+        if ((epoch.get("instrument"), epoch.get("epoch_id"), epoch.get("epoch_window"), epoch.get("basis"))
+                != (source.instrument, source.epoch_id, source.epoch_window.model_dump(mode="json"),
+                    "historical_exchange_evidence")
+                or not epoch.get("evidence_refs")
+                or (fees.get("instrument"), fees.get("fee_epoch"), fees.get("fee_bps_taker"),
+                    fees.get("fee_bps_maker"))
+                != (source.instrument, source.costs.fee_epoch.model_dump(mode="json"),
+                    source.costs.fee_bps_taker, source.costs.fee_bps_maker)
+                or not fees.get("tier") or not fees.get("evidence_refs")
+                or (slippage.get("method"), slippage.get("bps")) != ("fixed_bps", source.costs.slippage_bps)
+                or not slippage.get("evidence_refs")
+                or funding != {"funding_notional": "exchange_settlement_mark",
+                               "event_timestamp": "actual_exchange_funding_time", "signal_use": "cost_only"}):
+            raise ValueError("M1 historical epoch, fee and funding qualification mismatch")
 
 
 def exact_json(raw, *, root_type=dict):

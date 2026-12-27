@@ -336,7 +336,7 @@ def verify_commitment(root, payload, contract):
     from tools.research_autonomy.m1_source import M1_MAPPING, M1_REAL_MAPPING, M1_REAL_VERSION, M1_VERSION
 
     if getattr(contract, "data_version", None) == M1_REAL_VERSION:
-        raise EvidenceBlocked("M1 historical terminal evidence requires an approved native execution route")
+        return _verify_m1_historical_commitment(root, payload, contract)
     if getattr(contract, "data_version", None) == M1_VERSION:
         raise EvidenceBlocked("M1 TEST_ONLY cannot create a terminal scientific commitment")
     required = {
@@ -460,6 +460,134 @@ def verify_commitment(root, payload, contract):
     return prepared, m, rows[0]
 
 
+def _verify_m1_gate_c(root, contract, source, evidence, mode):
+    """Read-only reproduction of the native Spec crossing. It grants no study authority."""
+    from tools.canon_intake import spec_writer as writer
+    from tools.research_factory.original_source import _committed, digest, path, semantic_hash
+    from tools.research_autonomy.m1_source import M1_REAL_ROOT, exact_json
+    from tools.research_autonomy.historical_source_gate import Refused
+
+    if type(evidence) is not dict or set(evidence) != {"gate_c_approval"}:
+        raise Refused("M1_NATIVE_GATE_C_REQUIRED")
+    relative = f"research/strategy_specs/{contract.strategy_spec_id}.strategy_spec.json"
+    spec_raw = _committed(root, relative, contract.repo_sha)
+    spec = exact_json(spec_raw)
+    golden = exact_json(_committed(root, "research/strategy_specs/STRAT-SPEC-0003.strategy_spec.json", contract.repo_sha))
+    if (contract.strategy_spec_id == "STRAT-SPEC-0003" or semantic_hash(spec) == semantic_hash(golden)
+            or digest(spec_raw) != contract.strategy_spec_hash):
+        raise Refused("M1_ORIGINAL_PARENT_REQUIRED")
+    gate_path = evidence["gate_c_approval"]
+    if (not isinstance(gate_path, str) or not gate_path.startswith("scratch/")
+            or not gate_path.endswith(".json") or gate_path.startswith(M1_REAL_ROOT + "sources/")):
+        raise Refused("M1_GATE_C_METADATA_PATH")
+    gate_raw = path(root, gate_path).read_bytes()
+    gate = exact_json(gate_raw)
+    records = [exact_json(line) for line in _committed(root, writer.AUDIT_PATH.as_posix(), contract.repo_sha).splitlines() if line.strip()]
+    matched = [r for r in records if r.get("canonical_target_path") == relative]
+    if len(matched) != 1 or len([r for r in records if r.get("approval_id") == gate.get("approval_id")]) != 1:
+        raise Refused("M1_GATE_C_AUDIT")
+    audit = matched[0]
+    if (digest(gate_raw) != source.gate_c_approval_sha256
+            or audit.get("approval_record_sha256") != source.gate_c_approval_sha256
+            or audit.get("approved_content_sha256") != contract.strategy_spec_hash
+            or audit.get("schema_version") != "gate_c_strategy_spec_write_audit_v1"
+            or audit.get("writer_version") != writer.WRITER_VERSION
+            or audit.get("validation_outcome") != "passed_before_write"
+            or audit.get("approved_by") != "Karl" or gate.get("approved_by") != "Karl"
+            or gate.get("approval_scope") != "one_append_only_canonical_strategy_spec_write"
+            or gate.get("authorizes_execution") is not False or gate.get("content_reviewed") is not True
+            or audit.get("source_hashes") != gate.get("source_hashes")):
+        raise Refused("M1_GATE_C_CONTENT_BINDING")
+    scope = writer.validate_approval_scope(gate)
+    if scope is None or scope["mode"] != mode:
+        raise Refused("M1_GATE_C_MODE_SCOPE")
+    if (audit.get("m1_scope") != scope
+                              or audit.get("approval_schema_version") != writer.M1_APPROVAL_VERSION):
+        raise Refused("M1_GATE_C_SCOPE_BINDING")
+    draft_id = gate["source_draft_id"]
+    if not isinstance(draft_id, str) or writer.DRAFT_ID_RE.fullmatch(draft_id) is None:
+        raise Refused("M1_GATE_C_DRAFT_ID")
+    expected_paths = {
+        "source_draft": (writer.DRAFT_ROOT / f"{draft_id}.draft_packet.json").as_posix(),
+        "review_trail": (writer.REVIEW_ROOT / f"{draft_id}.review_events.jsonl").as_posix(),
+        "eligibility_report": f"scratch/WP-CANON-ELIGIBILITY-VALIDATOR-01/reports/{draft_id}.eligibility_report.json",
+    }
+    for key, expected_path in expected_paths.items():
+        if gate[key]["path"] != expected_path:
+            raise Refused("M1_GATE_C_SOURCE_ROLE")
+        path(root, expected_path)
+    refs = {key: writer._verify_ref(root, gate[key], key) for key in expected_paths}
+    for key, ref in refs.items():
+        path(root, ref[0])
+        if (audit[key]["path"], audit[key]["sha256"]) != ref[:2]:
+            raise Refused("M1_GATE_C_SOURCE_BINDING")
+    writer._validate_draft(exact_json(refs["source_draft"][3]), refs["source_draft"][0],
+                           gate["source_draft_id"], gate["source_hashes"])
+    reviews = writer._validate_reviews(refs["review_trail"][3], gate["source_draft_id"])
+    writer._validate_eligibility(exact_json(refs["eligibility_report"][3]), gate["source_draft_id"], refs, reviews)
+    writer._independent_checks(spec, relative, refs, gate["approval_id"], m1_scope=scope)
+    source.require_spec(spec)
+
+
+
+def _verify_m1_historical_commitment(root, payload, contract):
+    from tools.research_autonomy.envelope import content_hash
+    from tools.research_autonomy.historical_source_gate import HistoricalSourceGate, M1ExecutionRequest
+    from tools.research_autonomy.store import ResearchAuthorityStore, _terminal_evidence
+
+    transaction = _terminal_evidence.get()
+    if (transaction is None or type(transaction[0]) is not ResearchAuthorityStore
+            or transaction[2] != Path(root).resolve() or transaction[3] != contract):
+        raise EvidenceBlocked("M1 historical terminal evidence requires an approved native execution route")
+    store, conn, root, _ = transaction
+    path, report = bound_json(root, payload["summary_binding"])
+    _, prepared = bound_json(root, payload["mapping_binding"])
+    receipt = report["custody_receipt"]
+    if report.get("mode") != "OWNER_CONTROLLED" or report.get("schema_version") != "cpw_m1_historical_observation_v2":
+        raise EvidenceBlocked("M1 owner-controlled observation required")
+    request = HistoricalSourceGate(store, root).verify_commit(receipt, _transaction=transaction)
+    study = receipt["study"]
+    if (type(request) is not M1ExecutionRequest or request.contract_hash != contract.contract_hash
+            or study["prepared"] != prepared or receipt["approval_sha256"] != payload["approval_sha256"]
+            or path.relative_to(root).as_posix() != study["output_root"] + "/historical_observation.json"
+            or payload["approval_id"] != receipt["audit_event_id"]
+            or payload["runner_result_sha256"] != file_hash(path)
+            or payload["prepared_hashes"] != prepared["hashes"]
+            or payload["attempt_number"] != 1
+            or any(payload[key] is not None for key in (
+                "fold_binding", "fold_manifest_binding", "fold_sha256", "robustness_binding", "robustness_sha256",
+            ))):
+        raise EvidenceBlocked("M1 terminal receipt binding mismatch")
+    if not store._replay(conn, receipt["audit_event_id"] + ":m1-historical-observation", "nonholdout_read",
+                         {"phase": "m1_historical_observation_v2", "report_sha256": content_hash(report)}):
+        raise EvidenceBlocked("M1 durable historical observation required")
+    populations = report["populations"]
+    expected = {row["variant_id"]: row for row in prepared["mapping"]}
+    if (set(populations) != {"in_sample", "out_of_sample"}
+            or report["populations_sha256"] != content_hash(populations)
+            or len(expected) != prepared["scientific_denominator"]
+            or report["real_scientific_trials"] != len(expected)):
+        raise EvidenceBlocked("M1 partition or population denominator mismatch")
+    selected = expected[payload["variant_id"]]
+    if any(payload[key] != selected[key] for key in (
+        "proposal_id", "scientific_trial_id", "campaign_id", "search_id", "contract_hash", "params_fingerprint",
+    )):
+        raise EvidenceBlocked("M1 trial mapping substitution")
+    rows = []
+    for population in populations.values():
+        runner._validate_in_memory_payload(population)
+        rowset = population["variant_result_rows"]
+        if (len(rowset) != len(expected) or {row["variant_id"] for row in rowset} != set(expected)
+                or any(row["assignment_hash"] != expected[row["variant_id"]]["params_fingerprint"]
+                       or row["data_coverage"]["data_slice_identity"] != request.data_identity for row in rowset)):
+            raise EvidenceBlocked("M1 terminal population substitution")
+        rows.append(next(row for row in rowset if row["variant_id"] == payload["variant_id"]))
+    category = "PERFORMANCE_RESULT" if all(row["outcome_category"] in {"successful", "failed"} for row in rows) else "SOFTWARE_FAILED"
+    if payload["classification"] != category:
+        raise EvidenceBlocked("M1 terminal outcome substitution")
+    return prepared, selected, rows[-1]
+
+
 def load_m1_fixture_preparation(root, prepared, contract, request):
     """Revalidate the exact prepared artifact chain before a TEST_ONLY reader use."""
     from tools.research_autonomy.historical_source_gate import M1Request
@@ -483,6 +611,8 @@ def verify_m1_historical_preparation(root, prepared, contract, request, public_o
 
 
 def _load_m1_preparation(root, prepared, contract, request, mapping_version, scratch_root, source_version):
+    from tools.research_autonomy.historical_source_gate import M1ExecutionRequest
+
     source = request.source
     if (contract.data_version != source_version
             or prepared.get("schema_version") != mapping_version
@@ -510,6 +640,25 @@ def _load_m1_preparation(root, prepared, contract, request, mapping_version, scr
         )
     ):
         raise EvidenceBlocked("M1 prepared strategy semantics substitution")
+    if type(request) is M1ExecutionRequest:
+        source_vm_id = original["pre_registration_support"]["variant_manifest_ref"]
+        source_paths = {
+            "spec": canonical_path,
+            "vm": f"research/variant_manifests/{source_vm_id}.variant_manifest.json",
+            "sweep": f"research/sweep_plans/{source.sweep_plan_id}.sweep_plan.json",
+        }
+        if prepared["source_paths"] != source_paths:
+            raise EvidenceBlocked("M1 source parent path substitution")
+        for key, digest in (("vm", source.variant_manifest_sha256), ("sweep", source.sweep_plan_sha256)):
+            committed_json(root, source_paths[key], contract.repo_sha, original=True)
+            if file_hash(root / source_paths[key]) != digest:
+                raise EvidenceBlocked("M1 frozen source parent hash substitution")
+        expected = {row["variant_id"]: row["parameter_values"] for row in prepared["mapping"]}
+        observed = {row["variant_id"]: row["parameter_values"] for row in vm["variant_assignments"]}
+        selected = sweep["test_selection"]["selected_variant_ids"]
+        if (observed != expected or len(vm["variant_assignments"]) != len(expected)
+                or len(selected) != len(expected) or set(selected) != set(expected)):
+            raise EvidenceBlocked("M1 signed prepared assignments substitution")
     return spec, vm, sweep
 
 

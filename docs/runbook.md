@@ -679,6 +679,13 @@ source files. The trusted controller must independently identify the operator,
 session, account and isolated DEMO secret reference before atomic consumption.
 Each exact REST path has a signed weight. Admission checks path, method,
 deadline, request and weight budgets and a single socket before forwarding.
-The native listen-key POST is the only permitted write-shaped request. The
+For READ_FIRST, only the native listen-key POST may write. The
 session must close the socket and return HOLD. The operational controller is
 unprovisioned. Fixture weights and test trust have no operational authority.
+
+The offline LIMIT_BUY_CANCEL test requires a second owner signature and a
+matching, unexpired READ_FIRST digest in the external nonce store. A fresh
+flat snapshot must precede one exact native GTC limit buy and cancellation
+of that same accepted, unfilled order. Missing or ambiguous evidence burns
+the permit and requires manual inspection. Never retry or resume. Both
+actions default to denied. No account, trust root or DEMO grant is installed.

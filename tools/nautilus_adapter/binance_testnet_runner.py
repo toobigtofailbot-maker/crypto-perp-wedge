@@ -66,6 +66,8 @@ class OfflineTransport:
                 return SimpleNamespace(status=400, headers={}, body=b'{"code":-2010,"msg":"B1 synthetic submit rejection"}')
             data = {**self.fixture["order_response"], "symbol": params["symbol"],
                     "clientOrderId": params["newClientOrderId"], "origQty": params["quantity"]}
+            if params.get("type") == "LIMIT":
+                data.update(price=params["price"], type="LIMIT")
         elif verb == "DELETE" and route == "order":
             if self.reject_cancel:
                 return SimpleNamespace(status=400, headers={},
@@ -201,8 +203,10 @@ def read_first(config, permit):
     config = {"profile": b1.PROFILE, "trader_id": card["trader_id"],
               "symbols": [k.removesuffix("-PERP.BINANCE") for k in card["instruments"]]}
 
+    mutation = card["actions"] == ["LIMIT_BUY_CANCEL"]
+
     async def observe():
-        transport, credentials = authority.open_read_only(card)
+        transport, credentials = authority.open_transport(card) if mutation else authority.open_read_only(card)
         b1.require(type(credentials) is tuple and len(credentials) == 2
                    and all(type(v) is str and v for v in credentials), "missing DEMO binding")
         b1.require(transport.account_fingerprint == card["account"], "wrong DEMO account")
@@ -210,28 +214,90 @@ def read_first(config, permit):
         request = transport.request
         socket_class = transport.websocket_class()
         limits = card["limits"]
-        count = weight = sockets = 0
+        count = weight = sockets = orders = cancels = 0
+        approved = None
+        current = None
+        closed = False
+        seen_ack = set()
 
         def admit(ok):
-            if not (ok and card["start"] <= time.time() < card["expiry"]
+            if not (ok and not closed and authority.active(card) and card["start"] <= time.time() < card["expiry"]
                     and not transport.ws_interrupted and not transport.uncertain_event
                     and not transport.query_failed):
                 transport.uncertain_event = True
                 raise PermissionError("read-first scope exhausted")
 
         async def bounded(method, url, *args, **kwargs):
-            nonlocal count, weight
+            nonlocal count, weight, orders, cancels
             parts = urlsplit(url)
             verb = str(method).rsplit(".", 1)[-1].upper()
             charge = card["weights"].get(parts.path)
+            mutation_allowed = False
+            if mutation and parts.path == "/fapi/v1/order" and verb in ("POST", "DELETE", "GET"):
+                admit(approved is not None and current is not None and current.synchronized
+                      and not current.client._is_dual_side_position and current.node.kernel.cache.order(
+                          approved.client_order_id) is approved)
+                body = kwargs.get("body", args[1] if len(args) > 1 else None)
+                pairs = parse_qsl(parts.query)
+                if body:
+                    pairs += parse_qsl(body.decode() if isinstance(body, bytes) else body)
+                params = dict(pairs)
+                signed = card["order"]
+                symbol = signed["instrument_id"].removesuffix("-PERP.BINANCE")
+                expected_id = "B1-" + signed["request_id"]
+                admit(len(pairs) == len(params) and params.get("symbol") == symbol
+                      and str(approved.client_order_id) == expected_id
+                      and not current.node.kernel.cache.positions_open())
+                if verb == "POST":
+                    admit(orders == 0 and cancels == 0 and params.get("newClientOrderId") == expected_id
+                          and params.get("side") == "BUY" and params.get("type") == "LIMIT"
+                          and params.get("timeInForce") == "GTC"
+                          and params.get("positionSide", "BOTH") == "BOTH"
+                          and params.get("reduceOnly", "false").lower() == "false"
+                          and set(params) <= {"symbol", "side", "type", "timeInForce", "quantity", "price",
+                              "newClientOrderId", "positionSide", "reduceOnly", "timestamp", "recvWindow",
+                              "signature", "newOrderRespType"}
+                          and b1.decimal(params["quantity"]) == b1.decimal(signed["quantity"])
+                          and b1.decimal(params["price"]) == b1.decimal(signed["limit_price"])
+                          and b1.decimal(params["quantity"]) * b1.decimal(params["price"])
+                          <= b1.decimal(limits["max_notional"]))
+                    orders += 1
+                elif verb == "GET":
+                    admit(cancels == 1 and approved.status.name == "CANCELED"
+                          and params.get("orderId") == str(approved.venue_order_id)
+                          and set(params) <= {"symbol", "orderId", "recvWindow", "timestamp", "signature"})
+                else:
+                    admit(orders == 1 and cancels == 0 and approved.venue_order_id is not None
+                          and params.get("origClientOrderId", expected_id) == expected_id
+                          and params.get("orderId", str(approved.venue_order_id)) == str(approved.venue_order_id)
+                          and ("orderId" in params or "origClientOrderId" in params)
+                          and set(params) <= {"symbol", "orderId", "origClientOrderId",
+                                                "timestamp", "recvWindow", "signature"})
+                    cancels += 1
+                mutation_allowed = True
             admit(parts.scheme + "://" + parts.netloc == b1.URLS["rest"] and not parts.fragment
                   and (verb == "GET" and parts.path in b1.READ_PATHS
-                       or verb == "POST" and parts.path == b1.LISTEN_KEY)
+                       or verb == "POST" and parts.path == b1.LISTEN_KEY or mutation_allowed)
                   and count < limits["max_requests"] and charge is not None
                   and weight + charge <= limits["max_weight"])
             count += 1
             weight += charge
-            return await request(method, url, *args, **kwargs)
+            reply = await request(method, url, *args, **kwargs)
+            if mutation_allowed:
+                try:
+                    ack = json.loads(reply.body)
+                    admit(reply.status == 200 and ack["symbol"] == symbol and ack["clientOrderId"] == expected_id
+                          and ack["status"] == ("NEW" if verb == "POST" else "CANCELED")
+                          and ack["side"] == "BUY" and ack["type"] == "LIMIT"
+                          and b1.decimal(ack["origQty"]) == b1.decimal(signed["quantity"])
+                          and b1.decimal(ack["price"]) == b1.decimal(signed["limit_price"])
+                          and b1.decimal(ack["executedQty"]) == 0
+                          and type(ack["orderId"]) is int and ack["orderId"] > 0
+                          and (verb == "POST" or str(ack["orderId"]) == str(approved.venue_order_id)))
+                except Exception:
+                    transport.uncertain_event = True
+                    raise PermissionError("ambiguous acknowledgement") from None
+            return reply
 
         class BoundedSocket:
             @staticmethod
@@ -241,13 +307,69 @@ def read_first(config, permit):
                 admit(parts.scheme + "://" + parts.netloc == b1.URLS["stream"]
                       and not parts.fragment and sockets < limits["max_sockets"] and sockets == 0)
                 sockets += 1
-                return await socket_class.connect(loop_, config, handler, **kwargs)
+
+                def watch(raw):
+                    event = json.loads(raw)
+                    if event["e"] == "ORDER_TRADE_UPDATE":
+                        row = event["o"]
+                        status = row["X"]
+                        if (approved is None or row["c"] != str(approved.client_order_id)
+                                or status in seen_ack or status not in {"NEW", "CANCELED"}
+                                or (status == "CANCELED" and cancels != 1)
+                                or row["x"] != status or b1.decimal(row["z"]) != 0):
+                            transport.uncertain_event = True
+                        seen_ack.add(status)
+                    handler(raw)
+
+                return await socket_class.connect(loop_, config, watch if mutation else handler, **kwargs)
 
         transport.request = bounded
         transport.websocket_class = lambda: BoundedSocket
         async with _native_session(config, transport, native_config) as state:
             result = b1.verify_read_first(state, card)
+            if mutation:
+                current = state
+                signed = card["order"]
+                quotes, reference = transport.fresh_quotes()
+                caps = {k: limits["max_notional"] for k in ("order_cap", "gross_cap", "net_cap")}
+                caps["fee_reserve"] = signed["fee_reserve"]
+                intent = dict(request_id=signed["request_id"], instrument_id=signed["instrument_id"],
+                              target_qty=signed["quantity"])
+                approved = b1.prepare_offline_order(state, intent, quotes, now_ns=time.time_ns(),
+                    limits=caps, reference=reference, limit_price=signed["limit_price"])
+                admit(approved is not None)
+                state.strategy.submit_order(approved)
+                for _ in range(40):
+                    await asyncio.sleep(0.005)
+                admit(seen_ack == {"NEW"} and orders == 1 and approved.status.name == "ACCEPTED" and approved.venue_order_id
+                      and not approved.trade_ids)
+                state.strategy.cancel_order(approved)
+                for _ in range(40):
+                    await asyncio.sleep(0.005)
+                admit(seen_ack == {"NEW", "CANCELED"} and cancels == 1 and approved.status.name == "CANCELED" and not approved.trade_ids)
+                # Flat accounts may omit closed orders from mass status. Require
+                # the native single-order report as well as the exposure snapshot.
+                from nautilus_trader.core.uuid import UUID4
+                from nautilus_trader.execution.messages import GenerateOrderStatusReport
+                command = GenerateOrderStatusReport(approved.instrument_id, approved.client_order_id,
+                                                    approved.venue_order_id, UUID4(), time.time_ns())
+                report = await state.client.generate_order_status_report(command)
+                admit(report is not None and report.client_order_id == approved.client_order_id
+                      and report.venue_order_id == approved.venue_order_id
+                      and report.instrument_id == approved.instrument_id and report.order_status == approved.status
+                      and report.account_id == approved.account_id and report.order_side == approved.side
+                      and report.quantity == approved.quantity and report.price == approved.price
+                      and report.filled_qty == approved.filled_qty)
+                mass, observed = await observe_mass(state)
+                admit(observed["complete_for_observation"] and mass is not None
+                      and not state.node.kernel.cache.orders_open()
+                      and not state.node.kernel.cache.positions_open())
+                result = dict(decision=b1.HOLD, read_first=True, orders=orders, cancels=cancels,
+                              new_orders=False, resume=False)
         admit(sockets == 1 and transport.socket.is_closed())
+        closed = True
+        if not mutation:
+            authority.observed(card)
         return result
 
     remaining = card["expiry"] - time.time()

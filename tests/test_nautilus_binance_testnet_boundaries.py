@@ -408,7 +408,7 @@ def demo_gate(monkeypatch):
         weights={path: 1 for path in b1.READ_PATHS | {b1.LISTEN_KEY}})
     calls, burned, lock = [], set(), Lock()
 
-    def consume(digest, nonce, expiry):
+    def consume(digest, nonce, expiry, card):
         with lock:
             if authority.revoked or nonce in burned or expiry <= time.time():
                 return False
@@ -426,6 +426,8 @@ def demo_gate(monkeypatch):
         consume=consume, revoked=False, open_read_only=open_read_only, account=binding["account"])
     runtime = {k: binding[k] for k in ("operator", "session", "account", "secret_ref")}
     authority.runtime_identity = lambda: runtime
+    authority.active = lambda card: not authority.revoked and card["nonce"] in burned
+    authority.observed = lambda card: None
     monkeypatch.setattr(b1, "_demo_authority", lambda: authority)
 
     def signed(**changes):
@@ -435,10 +437,11 @@ def demo_gate(monkeypatch):
         raw = json.dumps(card, sort_keys=True, separators=(",", ":")).encode()
         authority.card_sha256 = b1.hashlib.sha256(raw).hexdigest()
         return raw, key.sign(b"CPW/B1-E/DEMO/v1\0" + raw)
+    authority.other_domain = lambda raw: key.sign(b"TEST_ONLY/other-domain" + raw)
     return authority, signed, calls
 
 
-@pytest.mark.parametrize("case", ["unsigned", "signature", "tamper", "owner", "operator", "session",
+@pytest.mark.parametrize("case", ["unsigned", "wrong_domain", "signature", "tamper", "owner", "operator", "session",
     "head", "account", "secret_ref", "instruments", "limits", "routes", "actions", "expiry",
     "start", "revoked", "missing_trust", "wrong_symbol", "wrong_trader", "wrong_key"])
 def test_demo_denies_before_transport_or_factory(demo_gate, monkeypatch, case):
@@ -447,6 +450,8 @@ def test_demo_denies_before_transport_or_factory(demo_gate, monkeypatch, case):
     permit = signed()
     if case == "unsigned":
         permit = None
+    elif case == "wrong_domain":
+        permit = (permit[0], authority.other_domain(permit[0]))
     elif case == "signature":
         permit = (permit[0], bytes(64))
     elif case == "tamper":
@@ -593,3 +598,169 @@ def test_direct_read_first_has_no_trust_argument(demo_gate, monkeypatch):
     with pytest.raises(TypeError):
         read_first(CONFIG, permit, authority)
     assert not calls
+
+def _test_store(path):
+    import sqlite3
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE b1_permits(
+            nonce TEXT PRIMARY KEY, digest TEXT UNIQUE, context TEXT, expiry INTEGER,
+            action TEXT, state TEXT)""")
+
+
+def _enroll_test_permit(authority, permit, path):
+    import sqlite3
+    card = json.loads(permit[0])
+    authority.store = path
+    stat = path.stat()
+    authority.store_identity = (stat.st_dev, stat.st_ino)
+    authority.open_transport = authority.open_read_only
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO b1_permits VALUES (?,?,?,?,?,?)",
+                   (card["nonce"], authority.card_sha256, b1.DemoAuthority._context(card),
+                    card["expiry"], card["actions"][0], "APPROVED"))
+    return card
+
+
+def test_durable_nonce_restart_race_and_revocation(demo_gate, tmp_path):
+    import sqlite3
+    import subprocess
+    import sys
+    authority, signed, calls = demo_gate
+    path = tmp_path / "nonce.db"
+    _test_store(path)
+    card = _enroll_test_permit(authority, signed(), path)
+    code = """
+import sys,json
+from pathlib import Path
+from types import SimpleNamespace
+from src.execution.nautilus_binance_testnet import DemoAuthority
+p = Path(sys.argv[1])
+c = json.loads(sys.argv[2])
+d = sys.argv[3]
+s = p.stat()
+a = DemoAuthority(SimpleNamespace(store=p,store_identity=(s.st_dev,s.st_ino),
+    binding={},public_key=None,card_sha256=d))
+try:
+    a.consume(d,c['nonce'],c['expiry'],c)
+except ValueError:
+    sys.exit(2)
+"""
+    args = [sys.executable, "-B", "-c", code, str(path), json.dumps(card), authority.card_sha256]
+    children = [subprocess.Popen(args) for _ in range(3)]
+    assert sorted(p.wait(timeout=30) for p in children) == [0, 2, 2]
+    assert subprocess.run(args, timeout=30).returncode == 2
+    instance = b1.DemoAuthority(authority)
+    assert instance.active(card)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE b1_permits SET state='REVOKED'")
+    assert not instance.active(card)
+    with pytest.raises(ValueError):
+        instance.observed(card)
+    assert not calls
+
+
+def test_durable_unavailable_or_corrupt_store_refused(demo_gate, tmp_path):
+    authority, signed, calls = demo_gate
+    path = tmp_path / "nonce.db"
+    _test_store(path)
+    card = _enroll_test_permit(authority, signed(), path)
+    instance = b1.DemoAuthority(authority)
+    path.write_bytes(b"bad store")
+    with pytest.raises(Exception, match="database"):
+        instance.consume(authority.card_sha256, card["nonce"], card["expiry"], card)
+    assert not calls
+
+
+@pytest.mark.parametrize("case", ["cancel", "no_prior", "lost", "missing", "corrupt", "rejected",
+                                  "cancel_rejected", "wrong_account", "stale_quote", "cap", "external", "partial", "duplicate", "revoked"])
+def test_guarded_native_limit_and_cleanup(demo_gate, tmp_path, monkeypatch, case):
+    from tools.nautilus_adapter.binance_testnet_runner import OfflineTransport
+    authority, signed, calls = demo_gate
+    db = tmp_path / "nonce.db"
+    _test_store(db)
+    monkeypatch.setattr(b1, "_TRUST", authority)
+    monkeypatch.setattr(b1, "_demo_authority", lambda: b1.DemoAuthority(b1._TRUST))
+    prior = signed()
+    _enroll_test_permit(authority, prior, db)
+    if case != "no_prior":
+        assert b1.physical_node(CONFIG, prior)["read_first"]
+    prior_digest = authority.card_sha256
+    authority.binding.update(actions=["LIMIT_BUY_CANCEL"], nonce="f"*32, prior_read=prior_digest,
+        order=dict(instrument_id="BTCUSDT-PERP.BINANCE", request_id="bounded", quantity="0.010",
+                   limit_price="60000", fee_reserve="0.001"))
+    authority.binding["weights"]["/fapi/v1/order"] = 1
+    authority.binding["limits"].update(max_orders=1,max_cancels=1,max_notional="599" if case=="cap" else "600")
+    permit = signed()
+    _enroll_test_permit(authority, permit, db)
+    before = len(calls)
+    original = authority.open_transport
+    def open_test(card):
+        transport, creds = original(card)
+        if case in ("lost","missing","corrupt"):
+            transport.uncertain_submit = case
+        transport.reject_submit = case == "rejected"
+        transport.reject_cancel = case == "cancel_rejected"
+        if case == "wrong_account":
+            transport.account_fingerprint = "e"*64
+        if case == "external":
+            transport.fixture["responses"]["openOrders"] = [transport.fixture["order_response"]]
+        original_request = transport.request
+
+        async def exchange(method, url, *args, **kwargs):
+            if str(method).endswith("GET") and url.split("?")[0].endswith("/order"):
+                from types import SimpleNamespace
+                transport.requests.append(dict(method="GET", route="order", symbol="BTCUSDT"))
+                rows = transport.fixture["responses"]["allOrders"]
+                return SimpleNamespace(status=200, headers={}, body=json.dumps(rows[0]).encode())
+            response = await original_request(method, url, *args, **kwargs)
+            if not url.split("?")[0].endswith("/order") or response.status != 200 or transport.uncertain_event:
+                return response
+            row = json.loads(response.body)
+            row.update(time=time.time_ns() // 1_000_000, type="LIMIT", origType="LIMIT", price="60000.00",
+                       updateTime=time.time_ns() // 1_000_000)
+            transport.fixture["responses"]["allOrders"] = [row]
+            now = row["updateTime"]
+            status = row["status"]
+            if case == "partial":
+                status = "PARTIALLY_FILLED"
+            data = dict(s=row["symbol"], c=row["clientOrderId"], S="BUY", o="LIMIT", f="GTC",
+                        q=row["origQty"], p=row["price"], ap="0", x=row["status"], X=status,
+                        i=row["orderId"], l="0", z="0", L="0", N="USDT", n="0", T=now, t=0,
+                        b="0", a="0", m=False, R=False, wt="CONTRACT_PRICE", ot="LIMIT",
+                        ps="BOTH", pP=False, si=0, ss=0, rp="0", gtd=0)
+            if case == "partial":
+                data.update(x="TRADE", l="0.005", z="0.005", L=row["price"], t=501)
+            raw = json.dumps(dict(e="ORDER_TRADE_UPDATE", E=now, T=now, o=data)).encode()
+            transport.socket.handler(raw)
+            if case == "duplicate":
+                transport.socket.handler(raw)
+            if case == "revoked":
+                import sqlite3
+                with sqlite3.connect(db) as store:
+                    store.execute("UPDATE b1_permits SET state='REVOKED' WHERE action='READ_FIRST'")
+            return response
+
+        transport.request = exchange
+        return transport, creds
+    authority.open_transport = open_test
+    async def instruments():
+        async with offline_session(CONFIG) as state:
+            return state.client._instrument_provider.list_all()
+    instruments = asyncio.run(instruments())
+    def fresh_quotes(self):
+        now = time.time_ns() - (6_000_000_000 if case == "stale_quote" else 0)
+        return ({str(i.id): quote(i,now,"60000" if i.base_currency.code=="BTC" else "3000")
+                 for i in instruments}, ("60000", now))
+    monkeypatch.setattr(OfflineTransport, "fresh_quotes", fresh_quotes, raising=False)
+    if case == "cancel":
+        result = b1.physical_node(CONFIG, permit)
+        assert result["orders"] == result["cancels"] == 1 and not result["resume"]
+    else:
+        with pytest.raises(PermissionError, match="NO_RESUME"):
+            b1.physical_node(CONFIG, permit)
+    with pytest.raises(PermissionError):
+        b1.physical_node(CONFIG, permit)
+    requests = [r for transport in calls[before:] for r in transport.requests if r["route"] == "order"]
+    assert len(requests) == (3 if case == "cancel" else 2 if case == "cancel_rejected" else
+                            1 if case in ("lost","missing","corrupt","rejected","partial","duplicate","revoked") else 0)
+    receipt("guarded-"+case, dict(classification="TEST_ONLY", requests=requests, decision=b1.HOLD))

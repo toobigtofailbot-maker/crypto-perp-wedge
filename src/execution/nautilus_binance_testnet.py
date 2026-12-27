@@ -50,9 +50,110 @@ def native_routes():
     return actual
 
 
+# Provisioned only by a separately reviewed, owner-controlled installation.
+# No CLI, environment or permit field can select a trust source.
+_TRUST = None
+
+
 def _demo_authority():
-    """No operational trust anchor is installed. Never accept trust from the caller."""
-    return None
+    if _TRUST is None:
+        return None
+    return DemoAuthority(_TRUST)
+
+
+class DemoAuthority:
+    """Adapter for an independently provisioned pin, identity and nonce store.
+
+    The owner controller supplies the immutable bindings, native transport factory
+    and pre-existing store. No schema creation, enrolment or default grant here.
+    """
+    def __init__(self, trust):
+        from pathlib import Path
+        self.trust = trust
+        self.binding = trust.binding
+        self.public_key = trust.public_key
+        self.card_sha256 = trust.card_sha256
+        self.store = Path(trust.store)
+        require(self.store.is_absolute() and self.store.resolve(strict=True) == self.store
+                and self.store.is_file() and not self.store.is_symlink(), "untrusted nonce store")
+        stat = self.store.stat()
+        require((stat.st_dev, stat.st_ino) == trust.store_identity, "nonce store identity changed")
+
+    def runtime_identity(self):
+        return self.trust.runtime_identity()
+
+    def open_read_only(self, card):
+        require(card["actions"] == ["READ_FIRST"], "observation only")
+        return self.open_transport(card)
+
+    def open_transport(self, card):
+        require(self.active(card), "stale or revoked action")
+        return self.trust.open_transport(card)
+
+    def _connection(self):
+        import sqlite3
+        stat = self.store.stat()
+        require((stat.st_dev, stat.st_ino) == self.trust.store_identity, "nonce store replaced")
+        db = sqlite3.connect(self.store.as_uri() + "?mode=rw", uri=True, timeout=2, isolation_level=None)
+        db.execute("PRAGMA synchronous=FULL")
+        require(db.execute("PRAGMA journal_mode").fetchone()[0] in {"delete", "wal"}, "unsafe durability")
+        return db
+
+    @staticmethod
+    def _context(card):
+        fields = ("owner", "head", "operator", "session", "account", "secret_ref",
+                  "trader_id", "instruments", "routes", "profile", "mode", "native")
+        return hashlib.sha256(json.dumps({k: card[k] for k in fields}, sort_keys=True,
+                                         separators=(",", ":")).encode()).hexdigest()
+
+    def consume(self, digest, nonce, expiry, card):
+        from contextlib import closing
+        import time
+        with closing(self._connection()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time_ns() // 1_000_000_000
+            context = self._context(card)
+            if card["actions"] != ["READ_FIRST"]:
+                require(db.execute("""SELECT 1 FROM b1_permits WHERE digest=? AND context=?
+                    AND action='READ_FIRST' AND state='OBSERVED' AND expiry>?""",
+                    (card["prior_read"], context, now)).fetchone() is not None,
+                    "prior verified read missing or revoked")
+            changed = db.execute("""UPDATE b1_permits SET state='CONSUMED'
+                WHERE nonce=? AND digest=? AND expiry=? AND expiry>? AND state='APPROVED'
+                AND context=? AND action=?""",
+                (nonce, digest, expiry, now, context, card["actions"][0])).rowcount
+            require(changed == 1, "expired, revoked, missing or used nonce")
+            db.commit()
+            return True
+
+    def active(self, card):
+        from contextlib import closing
+        import time
+        now = time.time_ns() // 1_000_000_000
+        with closing(self._connection()) as db:
+            current = db.execute("""SELECT 1 FROM b1_permits WHERE nonce=? AND digest=?
+                AND state='CONSUMED' AND expiry>? AND context=?""",
+                (card["nonce"], self.card_sha256, now, self._context(card))).fetchone()
+            if not current:
+                return False
+            if card["actions"] == ["READ_FIRST"]:
+                return True
+            return db.execute("""SELECT 1 FROM b1_permits WHERE digest=? AND context=?
+                AND state='OBSERVED' AND action='READ_FIRST' AND expiry>?""",
+                (card["prior_read"], self._context(card), now)).fetchone() is not None
+
+    def observed(self, card):
+        from contextlib import closing
+        import time
+        require(card["actions"] == ["READ_FIRST"], "observation only")
+        with closing(self._connection()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            count = db.execute("""UPDATE b1_permits SET state='OBSERVED' WHERE nonce=?
+                AND digest=? AND state='CONSUMED' AND expiry>? AND context=?""",
+                (card["nonce"], self.card_sha256, int(time.time()), self._context(card))).rowcount
+            require(count == 1, "read receipt refused")
+            db.commit()
+
 
 
 def _runtime_head():
@@ -99,8 +200,9 @@ def _authorize(config, permit, authority):
     require(type(card) is dict and raw == json.dumps(card, sort_keys=True, separators=(",", ":"),
             allow_nan=False).encode(), "noncanonical card")
     binding = authority.binding
+    mutation = card.get("actions") == ["LIMIT_BUY_CANCEL"]
     require(set(binding) == {"owner", "operator", "session", "head", "account", "secret_ref",
-            "instruments", "limits", "nonce", "start", "expiry", "actions", "weights"}
+            "instruments", "limits", "nonce", "start", "expiry", "actions", "weights"} | ({"prior_read", "order"} if mutation else set())
             and card == {**binding, "profile": PROFILE, "routes": URLS, "native": VERSION,
                          "trader_id": config["trader_id"], "mode": "ONE_WAY_NETTING"},
             "owner, execution context or action mismatch")
@@ -109,7 +211,7 @@ def _authorize(config, permit, authority):
             and re.fullmatch(r"[0-9a-f]{40}", card["head"])
             and re.fullmatch(r"[0-9a-f]{64}", card["account"])
             and re.fullmatch(r"[0-9a-f]{32}", card["nonce"]), "unbound identity")
-    require(card["actions"] == ["READ_FIRST"], "only initial observation is implemented")
+    require(mutation or card["actions"] == ["READ_FIRST"], "unsupported action")
     instruments = card["instruments"]
     require(type(instruments) is dict and sorted(instruments) == sorted(s + "-PERP.BINANCE" for s in config["symbols"])
             and all(re.fullmatch(r"[0-9a-f]{64}", h) for h in instruments.values()),
@@ -120,15 +222,28 @@ def _authorize(config, permit, authority):
             and limits["margin_mode"] == "CROSSED", "invalid limit set")
     for key in ("max_requests", "max_weight", "max_sockets", "max_seconds", "max_leverage"):
         require(type(limits[key]) is int and limits[key] > 0, "invalid resource budget")
-    require(all(type(limits[k]) is int and limits[k] == 0 for k in ("max_orders", "max_cancels"))
-            and decimal(limits["max_notional"]) == 0 and decimal(limits["wallet"]) > 0,
-            "read-first permits no mutations")
+    require(all(type(limits[k]) is int for k in ("max_orders", "max_cancels"))
+            and decimal(limits["wallet"]) > 0, "invalid limits")
+    if mutation:
+        order = card["order"]
+        require(set(order) == {"instrument_id", "request_id", "quantity", "limit_price", "fee_reserve"}
+                and order["instrument_id"] in instruments
+                and re.fullmatch(r"[a-z0-9-]{1,24}", order["request_id"])
+                and re.fullmatch(r"[0-9a-f]{64}", card["prior_read"]), "invalid order binding")
+        qty, price = decimal(order["quantity"]), decimal(order["limit_price"])
+        fee = decimal(order["fee_reserve"])
+        require(qty > 0 and price > 0 and 0 <= fee < 1 and limits["max_orders"] == limits["max_cancels"] == 1
+                and qty * price <= decimal(limits["max_notional"])
+                and qty * price * (1 + fee) < decimal(limits["wallet"]), "unsafe order caps")
+    else:
+        require(limits["max_orders"] == limits["max_cancels"] == 0
+                and decimal(limits["max_notional"]) == 0, "read-first permits no mutations")
     now = time.time_ns() // 1_000_000_000
     require(type(card["start"]) is type(card["expiry"]) is int
             and card["start"] <= now < card["expiry"]
             and card["expiry"] - card["start"] <= limits["max_seconds"], "outside signed UTC window")
     weights = card["weights"]
-    require(type(weights) is dict and set(weights) == READ_PATHS | {LISTEN_KEY}
+    require(type(weights) is dict and set(weights) == READ_PATHS | {LISTEN_KEY} | ({"/fapi/v1/order"} if mutation else set())
             and all(type(v) is int and v > 0 for v in weights.values()), "unbound request weights")
     require(card["head"] == _runtime_head(), "wrong running HEAD")
     require(authority.runtime_identity() == {k: card[k] for k in
@@ -136,13 +251,13 @@ def _authorize(config, permit, authority):
     native_routes()
     # The trusted service must check current revocation and atomically burn the nonce
     # in one durable operation. A failed or ambiguous consume never gets a retry.
-    require(authority.consume(digest, card["nonce"], card["expiry"]) is True,
+    require(authority.consume(digest, card["nonce"], card["expiry"], card) is True,
             "revoked, expired or already consumed")
     return card
 
 
 def physical_node(config, permit=None):
-    """No public trust override, credential argument, raw node return or mutation path."""
+    """No public trust override, credential argument or raw node return."""
     validate_profile(config)
     from tools.nautilus_adapter.binance_testnet_runner import read_first
     try:
@@ -275,7 +390,7 @@ def plan_order(instrument, quote, current, target, *, now_ns, free_balance, expo
             "reduce_only": abs(target) < abs(current), "notional": notional}
 
 
-def prepare_offline_order(state, intent, quotes, *, now_ns, limits, reference=None):
+def prepare_offline_order(state, intent, quotes, *, now_ns, limits, reference=None, limit_price=None):
     """Bounded TEST_ONLY intent -> native order; caller never gets physical permission.
 
     Native cache supplies idempotency and settled account/position truth. There is
@@ -328,6 +443,14 @@ def prepare_offline_order(state, intent, quotes, *, now_ns, limits, reference=No
     plan = plan_order(instrument, quotes[intent["instrument_id"]], current, intent["target_qty"], now_ns=now_ns,
         free_balance=free, exposures=exposures,
         reference=reference, **limits)
+    if limit_price is not None:
+        price = decimal(limit_price)
+        require(plan["side"] == "BUY" and not plan["reduce_only"] and current == 0
+                and quotes[intent["instrument_id"]].ask_price.as_decimal() == price,
+                "signed limit and current ask must match")
+        return state.strategy.order_factory.limit(instrument.id, OrderSide.BUY,
+            instrument.make_qty(plan["quantity"]), instrument.make_price(price),
+            client_order_id=identity, tags=["B1-CONTENT-" + digest])
     return state.strategy.order_factory.market(instrument.id,
         OrderSide.BUY if plan["side"] == "BUY" else OrderSide.SELL,
         instrument.make_qty(plan["quantity"]), reduce_only=plan["reduce_only"],

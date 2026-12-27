@@ -7,7 +7,7 @@ pinned DEMO resolver after the legacy TESTNET REST and stream mismatch.
 
 The manual proof injects synthetic transports. Its account, private event
 and order observations are offline fixtures. Funding cash is unavailable.
-The physical entry refuses requests even when a caller supplies permit-shaped
+The default entry refuses requests even when a caller supplies permit-shaped
 data. Enabling physical access requires the separate exact B1-E action gate.
 
 After reconnect or uncertain history, the proof refuses new intents and requires
@@ -33,8 +33,8 @@ The accepted P1 seven-fill HOLD boundary still applies.
 The strategy submission test covers lost, missing and corrupt acknowledgements
 and a late acknowledgement. A single submission remains linked to its native
 order. Uncertainty prevents further submission. Synthetic position-risk
-observations include mark, notional and unrealized PnL. Funding cash, index
-and full wallet conservation require independent source evidence.
+observations include mark, notional and unrealized PnL. The controlled cycle checks funding cash, index and wallet conservation
+against synthetic responses. Actual venue evidence remains pending.
 
 The owner granted exact offline input validation and B1-only dual-platform
 coverage. Release evidence must preserve the original 48 parent assignments,
@@ -47,15 +47,15 @@ controller must check revocation and atomically consume its nonce before
 providing a bounded DEMO transport. The read-first scenario requires flat,
 fresh, matched account and instrument observations and holds after inspection.
 Tests use ephemeral trust and injected transport. Operational trust is absent.
-A separate owner-reviewed controller and physical action grant are required.
+Independent review, owner provisioning and an exact physical action grant are required.
 
 B1-E read-first admission checks the clean running Git HEAD and both executable
 source files. The trusted controller must independently identify the operator,
 session, account and isolated DEMO secret reference before atomic consumption.
 Each exact REST path has a signed weight. Admission checks path, method,
 deadline, request and weight budgets and a single socket before forwarding.
-For READ_FIRST, only the native listen-key POST may write. The
-session must close the socket and return HOLD. The operational controller is
+READ_FIRST permits only native listen-key POST and DELETE as writes.
+The session must close the socket and return HOLD. The operational controller is
 unprovisioned. Fixture weights and test trust have no operational authority.
 
 The offline LIMIT_BUY_CANCEL test requires a second owner signature and a
@@ -64,3 +64,24 @@ flat snapshot must precede one exact native GTC limit buy and cancellation
 of that same accepted, unfilled order. Missing or ambiguous evidence burns
 the permit and requires manual inspection. Never retry or resume. Both
 actions default to denied. No account, trust root or DEMO grant is installed.
+
+
+### B1-E owner-controlled DEMO entry
+
+After independent review, use the isolated Linux runner with Python 3.12.10
+and `-I -S -B`. The explicit `--owner` entry requires a separate root-owned
+pin under `/etc/cpw-b1`, a sealed checkout and interpreter, a dedicated operator,
+and a private durable state directory. The owner installs one signed action
+at a time. The runner verifies identity and burns an append-only witness and
+SQLite nonce before prompting for DEMO credentials. Missing storage support
+or a mismatched pin denies launch. See the exact-head OWNER_RUN_NEXT.md
+evidence for the reviewed commands.
+
+A successful READ_FIRST ends in HOLD. A separately signed action may use
+that one unexpired observation for a single cancel test or a four-leg cycle
+across two symbols. Each buy requires a matching reduce-only sell before the
+next symbol. A separate signed READBACK checks the closed cycle after restart.
+Partial or unknown fills, stale quotes, lost messages and accounting conflicts
+stop the sequence. Inspect the account manually after uncertainty. No retry,
+automatic flatten or resumption. Seven-fill recovery remains FROZEN /
+RECONCILIATION_REQUIRED / NO_NEW_ORDERS / NO_RESUME.

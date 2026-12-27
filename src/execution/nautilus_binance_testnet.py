@@ -68,6 +68,7 @@ class DemoAuthority:
     and pre-existing store. No schema creation, enrolment or default grant here.
     """
     def __init__(self, trust):
+        self.operational = getattr(trust, "operational", False)
         from pathlib import Path
         self.trust = trust
         self.binding = trust.binding
@@ -83,7 +84,7 @@ class DemoAuthority:
         return self.trust.runtime_identity()
 
     def open_read_only(self, card):
-        require(card["actions"] == ["READ_FIRST"], "observation only")
+        require(card["actions"] in (["READ_FIRST"], ["READBACK"]), "observation only")
         return self.open_transport(card)
 
     def open_transport(self, card):
@@ -109,11 +110,13 @@ class DemoAuthority:
     def consume(self, digest, nonce, expiry, card):
         from contextlib import closing
         import time
+        if self.operational:
+            self.trust.burn_once()
         with closing(self._connection()) as db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time_ns() // 1_000_000_000
             context = self._context(card)
-            if card["actions"] != ["READ_FIRST"]:
+            if card["actions"] not in (["READ_FIRST"], ["READBACK"]):
                 require(db.execute("""SELECT 1 FROM b1_permits WHERE digest=? AND context=?
                     AND action='READ_FIRST' AND state='OBSERVED' AND expiry>?""",
                     (card["prior_read"], context, now)).fetchone() is not None,
@@ -127,6 +130,8 @@ class DemoAuthority:
             return True
 
     def active(self, card):
+        if self.operational and self.trust.revoked():
+            return False
         from contextlib import closing
         import time
         now = time.time_ns() // 1_000_000_000
@@ -136,16 +141,17 @@ class DemoAuthority:
                 (card["nonce"], self.card_sha256, now, self._context(card))).fetchone()
             if not current:
                 return False
-            if card["actions"] == ["READ_FIRST"]:
+            if card["actions"] in (["READ_FIRST"], ["READBACK"]):
                 return True
             return db.execute("""SELECT 1 FROM b1_permits WHERE digest=? AND context=?
                 AND state='OBSERVED' AND action='READ_FIRST' AND expiry>?""",
                 (card["prior_read"], self._context(card), now)).fetchone() is not None
 
     def observed(self, card):
+        require(self.active(card), "inactive read")
         from contextlib import closing
         import time
-        require(card["actions"] == ["READ_FIRST"], "observation only")
+        require(card["actions"] in (["READ_FIRST"], ["READBACK"]), "observation only")
         with closing(self._connection()) as db:
             db.execute("BEGIN IMMEDIATE")
             count = db.execute("""UPDATE b1_permits SET state='OBSERVED' WHERE nonce=?
@@ -179,8 +185,8 @@ READ_PATHS = frozenset({
 LISTEN_KEY = "/fapi/v1/listenKey"
 
 
-def _authorize(config, permit, authority):
-    """Consume only a signed, externally pinned, single-use read-first DEMO card."""
+def _authorize(config, permit, authority, *, verify_only=False):
+    """Validate a pinned, signed action. Only the launch path consumes it."""
     import time
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -200,9 +206,11 @@ def _authorize(config, permit, authority):
     require(type(card) is dict and raw == json.dumps(card, sort_keys=True, separators=(",", ":"),
             allow_nan=False).encode(), "noncanonical card")
     binding = authority.binding
-    mutation = card.get("actions") == ["LIMIT_BUY_CANCEL"]
+    cycle = card.get("actions") == ["TWO_SYMBOL_CYCLE"]
+    mutation = cycle or card.get("actions") == ["LIMIT_BUY_CANCEL"]
+    readback = card.get("actions") == ["READBACK"]
     require(set(binding) == {"owner", "operator", "session", "head", "account", "secret_ref",
-            "instruments", "limits", "nonce", "start", "expiry", "actions", "weights"} | ({"prior_read", "order"} if mutation else set())
+            "instruments", "limits", "nonce", "start", "expiry", "actions", "weights"} | ({"prior_read", "order"} if mutation or readback else set())
             and card == {**binding, "profile": PROFILE, "routes": URLS, "native": VERSION,
                          "trader_id": config["trader_id"], "mode": "ONE_WAY_NETTING"},
             "owner, execution context or action mismatch")
@@ -211,7 +219,12 @@ def _authorize(config, permit, authority):
             and re.fullmatch(r"[0-9a-f]{40}", card["head"])
             and re.fullmatch(r"[0-9a-f]{64}", card["account"])
             and re.fullmatch(r"[0-9a-f]{32}", card["nonce"]), "unbound identity")
-    require(mutation or card["actions"] == ["READ_FIRST"], "unsupported action")
+    require(mutation or readback or card["actions"] == ["READ_FIRST"], "unsupported action")
+    if readback:
+        require(getattr(authority, "operational", False) and set(card["order"]) == {"cycle_nonce", "receipt_sha256"}
+                and re.fullmatch(r"[0-9a-f]{32}", card["order"]["cycle_nonce"])
+                and re.fullmatch(r"[0-9a-f]{64}", card["order"]["receipt_sha256"])
+                and re.fullmatch(r"[0-9a-f]{64}", card["prior_read"]), "invalid evidence binding")
     instruments = card["instruments"]
     require(type(instruments) is dict and sorted(instruments) == sorted(s + "-PERP.BINANCE" for s in config["symbols"])
             and all(re.fullmatch(r"[0-9a-f]{64}", h) for h in instruments.values()),
@@ -224,7 +237,28 @@ def _authorize(config, permit, authority):
         require(type(limits[key]) is int and limits[key] > 0, "invalid resource budget")
     require(all(type(limits[k]) is int for k in ("max_orders", "max_cancels"))
             and decimal(limits["wallet"]) > 0, "invalid limits")
-    if mutation:
+    if cycle:
+        legs = card["order"]
+        require(getattr(authority, "operational", False) and type(legs) is list and len(legs) == 4
+                and len(instruments) == 2 and re.fullmatch(r"[0-9a-f]{64}", card["prior_read"])
+                and limits["max_orders"] == 4 and limits["max_cancels"] == 0, "cycle scope")
+        ids = set()
+        total = D(0)
+        for i, leg in enumerate(legs):
+            require(set(leg) == {"instrument_id", "request_id", "quantity", "limit_price", "fee_reserve"}
+                    and leg["instrument_id"] in instruments
+                    and re.fullmatch(r"[a-z0-9-]{1,24}", leg["request_id"]), "cycle leg")
+            qty, price, fee = map(decimal, (leg["quantity"], leg["limit_price"], leg["fee_reserve"]))
+            require(qty > 0 and price > 0 and 0 < fee < 1 and qty * price * (1 + fee)
+                    < decimal(limits["wallet"]), "cycle budget")
+            ids.add(leg["request_id"])
+            total += qty * price
+            if i % 2:
+                require(leg["instrument_id"] == legs[i-1]["instrument_id"]
+                        and qty == decimal(legs[i-1]["quantity"]), "unmatched reduce-only leg")
+        require(len(ids) == 4 and legs[0]["instrument_id"] != legs[2]["instrument_id"]
+                and total == decimal(limits["max_notional"]), "cycle aggregate")
+    elif mutation:
         order = card["order"]
         require(set(order) == {"instrument_id", "request_id", "quantity", "limit_price", "fee_reserve"}
                 and order["instrument_id"] in instruments
@@ -243,12 +277,18 @@ def _authorize(config, permit, authority):
             and card["start"] <= now < card["expiry"]
             and card["expiry"] - card["start"] <= limits["max_seconds"], "outside signed UTC window")
     weights = card["weights"]
-    require(type(weights) is dict and set(weights) == READ_PATHS | {LISTEN_KEY} | ({"/fapi/v1/order"} if mutation else set())
+    paths = READ_PATHS | {LISTEN_KEY}
+    if getattr(authority, "operational", False):
+        from tools.nautilus_adapter.binance_testnet_runner import EXTRA_READS
+        paths |= EXTRA_READS
+    require(type(weights) is dict and set(weights) == paths | ({"/fapi/v1/order"} if mutation else set())
             and all(type(v) is int and v > 0 for v in weights.values()), "unbound request weights")
     require(card["head"] == _runtime_head(), "wrong running HEAD")
     require(authority.runtime_identity() == {k: card[k] for k in
             ("operator", "session", "account", "secret_ref")}, "operator or account binding mismatch")
     native_routes()
+    if verify_only:
+        return card
     # The trusted service must check current revocation and atomically burn the nonce
     # in one durable operation. A failed or ambiguous consume never gets a retry.
     require(authority.consume(digest, card["nonce"], card["expiry"], card) is True,
@@ -391,7 +431,7 @@ def plan_order(instrument, quote, current, target, *, now_ns, free_balance, expo
 
 
 def prepare_offline_order(state, intent, quotes, *, now_ns, limits, reference=None, limit_price=None):
-    """Bounded TEST_ONLY intent -> native order; caller never gets physical permission.
+    """Bounded intent to native order. The caller must enforce the transport gate.
 
     Native cache supplies idempotency and settled account/position truth. There is
     no second durable request ledger and no retry of a partially completed target.
@@ -445,11 +485,13 @@ def prepare_offline_order(state, intent, quotes, *, now_ns, limits, reference=No
         reference=reference, **limits)
     if limit_price is not None:
         price = decimal(limit_price)
-        require(plan["side"] == "BUY" and not plan["reduce_only"] and current == 0
-                and quotes[intent["instrument_id"]].ask_price.as_decimal() == price,
-                "signed limit and current ask must match")
-        return state.strategy.order_factory.limit(instrument.id, OrderSide.BUY,
-            instrument.make_qty(plan["quantity"]), instrument.make_price(price),
+        reducing = plan["reduce_only"]
+        tick = quotes[intent["instrument_id"]]
+        require((not reducing and current == 0 and plan["side"] == "BUY" and tick.ask_price.as_decimal() == price)
+                or (reducing and current > 0 and plan["side"] == "SELL" and decimal(intent["target_qty"]) == 0
+                    and tick.bid_price.as_decimal() == price), "signed limit and current quote must match")
+        return state.strategy.order_factory.limit(instrument.id, OrderSide.SELL if reducing else OrderSide.BUY,
+            instrument.make_qty(plan["quantity"]), instrument.make_price(price), reduce_only=reducing,
             client_order_id=identity, tags=["B1-CONTENT-" + digest])
     return state.strategy.order_factory.market(instrument.id,
         OrderSide.BUY if plan["side"] == "BUY" else OrderSide.SELL,
@@ -576,7 +618,8 @@ def inspect_native_snapshot(state, mass, *, now_ns):
                 reasons.append("POSITION_REPORT_MISMATCH")
     if reasons:
         state.transport.uncertain_event = True
-    return {"classification": "TEST_ONLY_DEMO_TRANSPORT_INJECTED", "decision": HOLD,
+    classification = "DEMO_OBSERVATION" if getattr(state.transport, "operational", False) else "TEST_ONLY_DEMO_TRANSPORT_INJECTED"
+    return {"classification": classification, "decision": HOLD,
             "complete_for_observation": not reasons, "reasons": sorted(set(reasons)),
             "configured_instruments": sorted(str(i) for i in ids),
             "counts": {"accounts": len(accounts), "orders": len(orders), "fills": len(fills),

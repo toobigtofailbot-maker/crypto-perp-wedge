@@ -764,3 +764,377 @@ def test_guarded_native_limit_and_cleanup(demo_gate, tmp_path, monkeypatch, case
     assert len(requests) == (3 if case == "cancel" else 2 if case == "cancel_rejected" else
                             1 if case in ("lost","missing","corrupt","rejected","partial","duplicate","revoked") else 0)
     receipt("guarded-"+case, dict(classification="TEST_ONLY", requests=requests, decision=b1.HOLD))
+
+@pytest.fixture
+def owner_seat(tmp_path, monkeypatch, demo_gate, capsys):
+    """Exercise the installed path with isolated synthetic inputs. No operational trust."""
+    import os
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from tools.nautilus_adapter import binance_testnet_runner as runner
+    root = tmp_path / "owner"
+    state = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    state.mkdir(mode=0o700)
+    monkeypatch.setattr(runner, "OWNER", root)
+    monkeypatch.setattr(runner, "STATE", state)
+    key = Ed25519PrivateKey.generate()
+    auth, _, _ = demo_gate
+    pin = {k: auth.binding[k] for k in ("operator", "session", "secret_ref")}
+    pin.update(runtime={"head": "a" * 40}, public_key=key.public_key().public_bytes_raw().hex(),
+               account=b1.hashlib.sha256(b"TEST_ONLY_KEY").hexdigest())
+    uid = 98765
+    role = [uid]
+    monkeypatch.setattr(runner, "verify_pin", lambda: (pin, uid))
+    monkeypatch.setattr(os, "getuid", lambda: role[0])
+    monkeypatch.setattr(os, "chown", lambda *args: None)
+    monkeypatch.setattr(runner, "protected", lambda path, *args: path.stat())
+    monkeypatch.setattr(runner, "append_only", lambda path, install=False: None)
+    fixture = json.loads(runner.FIXTURE.read_text())
+    facts = dict(symbols=CONFIG["symbols"], wallet="1000", max_leverage=1, start=int(time.time()) - 1,
+                 expiry=int(time.time()) + 220, max_requests=160, max_weight=2400, max_seconds=240,
+                 trader_id=CONFIG["trader_id"], action="READ_FIRST",
+                 metadata={s["symbol"]: s for s in fixture["symbols"] if s["symbol"] in CONFIG["symbols"]})
+    calls = []
+    def invoke(action, path, sig=None):
+        args = [action, str(path)]
+        if sig:
+            args.extend(["--signature", str(sig)])
+        assert runner.owner_cli(args) == 0
+        return capsys.readouterr().out.strip()
+
+    def provision():
+        role[0] = uid
+        request = tmp_path / "facts.json"
+        request.write_bytes(runner.canonical(facts))
+        card = tmp_path / (facts["action"] + ".json")
+        assert runner.owner_cli(["prepare", str(request), str(card)]) == 0
+        sig = card.with_suffix(".sig")
+        sig.write_bytes(key.sign(card.with_suffix(".message").read_bytes()))
+        role[0] = 0
+        invoke("install", card, sig)
+        role[0] = uid
+        return card, sig
+
+    def open_mock(self, card):
+        transport = runner.DemoTransport(card, "TEST_ONLY_KEY")
+        calls.append(transport)
+        return transport, ("TEST_ONLY_KEY", "TEST_ONLY_SECRET")
+
+    monkeypatch.setattr(runner.InstalledGrant, "open_transport", open_mock)
+    return runner, pin, role, facts, calls, provision, invoke, fixture
+
+
+@pytest.mark.parametrize("case", ["revoke", "cycle", "fee_conflict", "cash_conflict"])
+def test_owner_cli_install_launch_confirm_and_refuse_replay(owner_seat, monkeypatch, case):
+    from urllib.parse import urlsplit, parse_qsl
+    runner, pin, role, facts, calls, provision, invoke, fixture = owner_seat
+    card, sig = provision()
+    orders, trades, income = [], [], []
+    loop = None
+
+    def response(self, method, target, headers):
+        url = urlsplit(target)
+        name = url.path.split("/")[-1]
+        params = dict(parse_qsl(url.query))
+        symbol = params.get("symbol")
+        now = time.time_ns() // 1_000_000
+        if name == "listenKey":
+            value = {"listenKey": "TEST_ONLY_SOCKET_KEY"} if method == "POST" else {}
+        elif name == "exchangeInfo":
+            value = dict(timezone="UTC", serverTime=now, rateLimits=[], exchangeFilters=[], assets=[],
+                         symbols=fixture["symbols"])
+        elif name == "account":
+            value = dict(fixture["responses"]["account"], updateTime=now, positions=[])
+            if orders:
+                wallet = D("1000") + sum(D(item["income"]) for item in income)
+                if case == "cash_conflict":
+                    wallet += D("0.01")
+                value.update(totalWalletBalance=str(wallet), availableBalance=str(wallet),
+                             totalMarginBalance=str(wallet), totalCrossWalletBalance=str(wallet))
+                value["assets"][0].update(walletBalance=str(wallet), availableBalance=str(wallet),
+                                          marginBalance=str(wallet), crossWalletBalance=str(wallet))
+        elif name == "symbolConfig":
+            value = [dict(fixture["responses"]["symbolConfig"][0], symbol=s) for s in CONFIG["symbols"]]
+        elif name == "time":
+            value = {"serverTime": now}
+        elif name == "commissionRate":
+            value = dict(symbol=symbol, makerCommissionRate="0.0002", takerCommissionRate="0.0004")
+        elif name == "bookTicker":
+            mark = "60000" if symbol == "BTCUSDT" else "3000"
+            value = dict(symbol=symbol, time=now, bidPrice=mark, askPrice=mark, bidQty="1", askQty="1")
+        elif name == "premiumIndex":
+            mark = "60000" if symbol == "BTCUSDT" else "3000"
+            value = dict(symbol=symbol, time=now, markPrice=mark, indexPrice=mark, lastFundingRate="0")
+        elif name == "order":
+            if method == "GET":
+                value = next(row for row in orders if str(row["orderId"]) == params["orderId"])
+            else:
+                assert method == "POST" and case != "revoke"
+                idx = len(orders)
+                order_id = 101 + idx
+                side = params["side"]
+                reduce = side == "SELL"
+                assert reduce == (idx % 2 == 1)
+                assert params.get("reduceOnly", "false").lower() == str(reduce).lower()
+                qty, price = params["quantity"], params["price"]
+                value = dict(fixture["order_response"], symbol=symbol, side=side, orderId=order_id,
+                             clientOrderId=params["newClientOrderId"], origQty=qty, price=price,
+                             reduceOnly=reduce, time=now, updateTime=now)
+                orders.append(dict(value, status="FILLED", executedQty=qty, avgPrice=price))
+                fee = D(qty) * D(price) * D("0.0004")
+                trades.append(dict(fixture["trade_template"], id=501+idx, orderId=order_id, symbol=symbol,
+                                   price=price, qty=qty, quoteQty=str(D(price)*D(qty)), time=now, maker=False,
+                                   buyer=not reduce, commission=str(fee), side=side))
+                income.append(dict(symbol=symbol, tranId=idx, asset="USDT", incomeType="COMMISSION",
+                                   income=str(-fee)))
+                row = dict(s=symbol, c=params["newClientOrderId"], S=side, o="LIMIT", f="GTC", q=qty,
+                           p=price, ap=price, x="NEW", X="NEW", i=order_id, l="0", z="0", L="0",
+                           N="USDT", n="0", T=now, t=0, b="0", a="0", m=False, R=reduce,
+                           wt="CONTRACT_PRICE", ot="LIMIT", ps="BOTH", pP=False, si=0, ss=0, rp="0", gtd=0)
+                def send():
+                    calls[-1].socket.handler(json.dumps(dict(e="ORDER_TRADE_UPDATE", E=now, T=now, o=row)).encode())
+                    row.update(x="TRADE", X="FILLED", l=qty, z=qty, L=price, n=str(fee), t=501+idx)
+                    calls[-1].socket.handler(json.dumps(dict(e="ORDER_TRADE_UPDATE", E=now, T=now, o=row)).encode())
+                loop.call_soon_threadsafe(send)
+        elif name in ("userTrades", "allOrders", "income"):
+            rows = {"userTrades": trades, "allOrders": orders, "income": income}[name]
+            value = [item for item in rows if item["symbol"] == symbol and
+                     ("orderId" not in params or str(item["orderId"]) == params["orderId"])]
+        elif name == "positionRisk" and len(orders) % 2:
+            row = orders[-1]
+            value = [dict(fixture["position_template"], symbol=row["symbol"], positionAmt=row["origQty"],
+                          entryPrice=row["price"], markPrice=row["price"], updateTime=now)]
+        else:
+            value = fixture["responses"][name]
+        return json.dumps(value).encode()
+
+    class LocalStream:
+        state = type("State", (), {"name": "OPEN"})()
+        async def close(self):
+            self.state = type("State", (), {"name": "CLOSED"})()
+        async def __aiter__(self):
+            while self.state.name == "OPEN":
+                await asyncio.sleep(0.005)
+            if False:
+                yield None
+
+    async def connect(self):
+        nonlocal loop
+        loop = asyncio.get_running_loop()
+        assert self.proxy is None
+        return LocalStream()
+
+    from websockets.asyncio.client import connect as ws_connect
+    monkeypatch.setattr(ws_connect, "__await__", lambda self: connect(self).__await__())
+    monkeypatch.setattr(runner.DemoTransport, "_http", response)
+    result = json.loads(invoke("run", card, sig))
+    assert result["read_first"] and result["closed"] and result["decision"] == b1.HOLD
+    assert result["weight"] <= facts["max_weight"] and result["count"] <= facts["max_requests"]
+    assert result["observations"]["wallet"] == "1000.00000000"
+    assert all(r["route"] != "order" for r in result["requests"])
+    assert "TEST_ONLY_KEY" not in json.dumps(result) and "TEST_ONLY_SOCKET_KEY" not in json.dumps(result)
+    with pytest.raises(ValueError):
+        invoke("run", card, sig)
+    role[0] = 0
+    assert invoke("confirm-read", card, sig) == result["digest"]
+    facts.update(action="LIMIT_BUY_CANCEL", prior_read=result["digest"],
+                 order=dict(instrument_id="BTCUSDT-PERP.BINANCE", request_id="guarded",
+                            quantity="0.010", limit_price="60000", fee_reserve="0.001"))
+    if case != "revoke":
+        facts.update(action="TWO_SYMBOL_CYCLE", order=[
+            dict(instrument_id=symbol + "-PERP.BINANCE", request_id=f"leg-{idx}", quantity=qty,
+                 limit_price=price, fee_reserve="0.0001" if case == "fee_conflict" else "0.001")
+            for idx, (symbol, qty, price) in enumerate([("BTCUSDT", "0.010", "60000")] * 2
+                                                     + [("ETHUSDT", "0.100", "3000")] * 2)])
+    mutation, mutation_sig = provision()
+    assert len(calls) == 1
+    if case == "cycle":
+        cycle = json.loads(invoke("run", mutation, mutation_sig))
+        assert cycle["orders"] == 4 and cycle["cancels"] == 0 and cycle["flat"] and cycle["closed"]
+        assert [leg["reduce_only"] for leg in cycle["legs"]] == [False, True, False, True]
+        assert D(cycle["legs"][-1]["after"]) == D("999.28")
+        assert cycle["resume"] is False and not cycle["new_orders"]
+        receipt("owner-cycle", dict(classification="TEST_ONLY", **cycle))
+        nonce = json.loads(mutation.read_bytes())["nonce"]
+        proof = runner.STATE / (nonce + ".receipt")
+        facts.update(action="READBACK", wallet=cycle["legs"][-1]["after"], prior_read=cycle["digest"],
+                     order=dict(cycle_nonce=nonce, receipt_sha256=b1.hashlib.sha256(proof.read_bytes()).hexdigest()))
+        check, check_sig = provision()
+        back = json.loads(invoke("run", check, check_sig))
+        assert back["flat"] and back["readback"] and back["legs"] == cycle["legs"]
+        assert all(r["route"] != "order" for r in back["requests"])
+        assert len(orders) == 4 and not back["resume"]
+        receipt("owner-readback", dict(classification="TEST_ONLY", **back))
+        return
+    if case != "revoke":
+        with pytest.raises((PermissionError, ValueError)):
+            invoke("run", mutation, mutation_sig)
+        assert len(orders) == (0 if case == "fee_conflict" else 1)
+        return
+    role[0] = 0
+    invoke("revoke", json.loads(card.read_bytes())["nonce"])
+    role[0] = 98765
+    with pytest.raises(ValueError):
+        invoke("run", mutation, mutation_sig)
+    assert len(calls) == 1
+    receipt("owner-read", dict(classification="TEST_ONLY", **result))
+
+
+@pytest.mark.parametrize("case", ["replaced", "forged", "rollback", "rollback_both", "revoked", "wrong_account", "crash"])
+def test_installed_replay_witness(owner_seat, case):
+    runner, pin, role, facts, calls, provision, invoke, fixture = owner_seat
+    card, sig = provision()
+    nonce = json.loads(card.read_bytes())["nonce"]
+    db = runner.STATE / (nonce + ".sqlite")
+    original = db.read_bytes()
+    if case == "replaced":
+        db.rename(db.with_suffix(".old"))
+        db.write_bytes(original)
+    elif case == "forged":
+        db.write_bytes(original + b"forged")
+    elif case == "revoked":
+        role[0] = 0
+        invoke("revoke", nonce)
+        role[0] = 98765
+    elif case == "wrong_account":
+        pin["account"] = "a" * 64
+    else:
+        instance = runner.InstalledGrant(pin, role[0], card.read_bytes(), sig.read_bytes())
+        if case == "crash":
+            instance.burn_once()
+        else:
+            b1._authorize(instance.config, instance.permit, b1.DemoAuthority(instance))
+            db.write_bytes(original)
+            if case == "rollback_both":
+                for marker in runner.STATE.glob("*.used"):
+                    marker.unlink()
+    with pytest.raises((ValueError, PermissionError)):
+        invoke("run", card, sig)
+    assert not calls
+
+
+@pytest.mark.parametrize("path", ["https://invalid.example/fapi/v1/time", "/fapi/v1/order", "/fapi/v1/withdraw",
+                                  "/fapi/v1/time?symbol=OTHERUSDT", "/fapi/v1/time?symbol=BTCUSDT&symbol=ETHUSDT"])
+def test_provider_rejects_before_io(owner_seat, monkeypatch, path):
+    runner, pin, role, facts, calls, provision, invoke, fixture = owner_seat
+    card, sig = provision()
+    provider = runner.DemoTransport(json.loads(card.read_bytes()), "TEST_ONLY_KEY")
+    monkeypatch.setattr(provider, "_http", lambda *args: pytest.fail("unapproved HTTP"))
+    url = b1.URLS["rest"] + path if path.startswith("/") else path
+    with pytest.raises(PermissionError):
+        asyncio.run(provider.request("GET", url, {"X-MBX-APIKEY": "TEST_ONLY_KEY"}))
+
+
+def test_owner_cli_without_anchor_denies_before_provider(monkeypatch, tmp_path):
+    from tools.nautilus_adapter import binance_testnet_runner as runner
+    monkeypatch.setattr(runner, "OWNER", tmp_path / "absent")
+    with pytest.raises(FileNotFoundError):
+        runner.owner_cli(["run", str(tmp_path / "card")])
+
+def test_owner_pin_and_signature_are_independent_of_permit(owner_seat, monkeypatch):
+    runner, pin, role, facts, calls, provision, invoke, fixture = owner_seat
+    card, sig = provision()
+    sig.write_bytes(bytes(64))
+    with pytest.raises(ValueError):
+        invoke("run", card, sig)
+    assert not calls
+    assert not list(runner.STATE.glob("*.used"))
+
+
+def test_owner_loader_substitution_denied(monkeypatch, tmp_path):
+    import sys
+    from tools.nautilus_adapter import binance_testnet_runner as runner
+    monkeypatch.setattr(sys, "flags", type("Flags", (), {"isolated": True, "no_site": True})())
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "version_info", (3, 12, 10))
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    site = tmp_path / "venv/lib/python3.12/site-packages"
+    site.mkdir(parents=True)
+    exe = tmp_path / "venv/bin/python"
+    exe.parent.mkdir()
+    exe.write_bytes(b"TEST_ONLY")
+    (tmp_path / "venv/pyvenv.cfg").write_text("TEST_ONLY")
+    monkeypatch.setattr(sys, "executable", str(exe))
+    import subprocess
+    monkeypatch.setattr(subprocess, "check_output", lambda command, **kw: b"" if "status" in command else b"x")
+    expected = runner.loader_identity()
+    module = site / "dependency.py"
+    module.write_text("TEST_ONLY")
+    assert runner.loader_identity() != expected
+    module.unlink()
+    try:
+        module.symlink_to(exe)
+    except OSError:
+        module.write_text("replacement")
+        assert runner.loader_identity() != expected
+        return
+    with pytest.raises(PermissionError):
+        runner.loader_identity()
+
+
+def test_owner_tls_redirect_and_stream_loss_are_terminal(owner_seat, monkeypatch):
+    import http.client
+    import ssl
+    from types import SimpleNamespace
+    from websockets.asyncio.client import connect
+    runner, pin, role, facts, calls, provision, invoke, fixture = owner_seat
+    card, _ = provision()
+    provider = runner.DemoTransport(json.loads(card.read_bytes()), "TEST_ONLY_KEY")
+    provider.admission = lambda ok: None
+    class Redirect:
+        def __init__(self, host, port, timeout, context):
+            assert host == "demo-fapi.binance.com" and port == 443
+            assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return SimpleNamespace(status=302)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Redirect)
+    with pytest.raises(PermissionError):
+        asyncio.run(provider.request("GET", b1.URLS["rest"] + "/fapi/v1/time",
+                                     {"X-MBX-APIKEY": "TEST_ONLY_KEY"}))
+    assert provider.query_failed
+    provider = runner.DemoTransport(json.loads(card.read_bytes()), "TEST_ONLY_KEY")
+    provider.listen_key = "TEST_ONLY_SOCKET_KEY"
+    provider.admission = lambda ok: None
+    class Lost:
+        async def __aiter__(self):
+            if False:
+                yield None
+    async def wire(self):
+        stop = ValueError()
+        assert self.process_redirect(stop) is stop
+        assert self.proxy is None
+        return Lost()
+
+    monkeypatch.setattr(connect, "__await__", lambda self: wire(self).__await__())
+    async def attempt():
+        cls = provider.websocket_class()
+        config = SimpleNamespace(url=b1.URLS["stream"] + "/ws?listenKey=" + provider.listen_key,
+                                 has_proxy_url=False)
+        socket = await cls.connect(None, config, None)
+        await socket.task
+        assert provider.ws_interrupted
+        with pytest.raises(ValueError):
+            await cls.connect(None, config, None)
+
+    asyncio.run(attempt())
+
+
+def test_owner_witness_rejects_unprotected_files(tmp_path):
+    import sys
+    from tools.nautilus_adapter import binance_testnet_runner as runner
+    if sys.platform != "linux":
+        return
+    path = tmp_path / "unprotected"
+    path.touch()
+    with pytest.raises((OSError, ValueError, PermissionError)):
+        runner.append_only(path)

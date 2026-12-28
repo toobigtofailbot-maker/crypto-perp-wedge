@@ -23,8 +23,8 @@ If two files state one rule, keep the home and link from the other.
 
 1. Read the WP identity and scope. Invoke **Ponytail LITE** before planning, coding or research. It cuts unneeded
    work, never acceptance.
-2. **Spec Kit**: write the bounded spec before the plan, in external scratch. Take its `specify` and `plan` methods
-   only. Create no constitution, `.specify/` tree or second governance.
+2. **Spec Kit** (`speckit-specify`, then `speckit-plan`): write the bounded spec before the plan, in an external scratch
+   project. Its `.specify/` support files go there too. Create no constitution, tracked specs or second governance.
 3. **Find Skills**: one bounded search of the trusted installed inventory for a real gap. Search only, no install.
 4. **wp-predraft-inspector**, **wp-readiness-preflight**, **wp-minimum-test-plan**: repo truth, call graph, path
    freeze, requirement-to-test trace.
@@ -44,14 +44,16 @@ Hashes are SHA-256 of the LF text. All four sources are MIT.
 
 | Skill | Source and commit | File | SHA-256 |
 |---|---|---|---|
-| Spec Kit | `github/spec-kit` `571736d35db0f0611f2faf90bc0703f2eb632670` | `templates/commands/specify.md` | `e3e7595ef13e1f05fd8dd72f794f1f46fe6074beb6abb0602c6ab036312c5a02` |
+| Spec Kit 1.4.9.dev0 | `github/spec-kit` `902ee5facce8791560e8e5a5eafbe9dee37cd2ea` | `templates/commands/specify.md` | `e3e7595ef13e1f05fd8dd72f794f1f46fe6074beb6abb0602c6ab036312c5a02` |
 | Spec Kit | same | `templates/commands/plan.md` | `206a0386d20b3eed4c087a4d9de247a3e7b2b59348bf3c801fc74f63ca2726a5` |
 | Find Skills | `vercel-labs/skills` `cf40f6eb937e8ec9212250622e95d59b276f6802` | `skills/find-skills/SKILL.md` | `f9b871b279ed2af6400435f7f1ed4168e8e2db9f86b94c4baba0a50a235c09a6` |
 | icm-architect | `RinDig/icm-architect` `8bc2f5610d3843b3ffa31a142effe6b6337fef3c` | `SKILL.md` | `f655cd999ab3181ed04e00ad5eaa2733b69481765d5231b6cfe79a9b6222e96a` |
 | ICM method | `RinDig/Interpretable-Context-Methodology` `02ba5d85c7871b75c7c702a2d8da6524723d53d4` | `README.md` | `70de436095660ec442d0c897aeebdb75b623952ee0aadd520ab3494e73694442` |
 
-Fetch pinned text into external scratch and read it as data. Run none of its scripts, install nothing globally and
-commit no copy. The other skills named above are client-installed; record the hash you actually loaded.
+Prefer the native client skill and record the hash it loaded. Spec Kit skills are rendered from these templates by its own
+client integration, so their hash differs: check it against the install's `PROVENANCE.json`. Without a native install,
+fetch the pinned text into external scratch, read it as data and say so in the receipt. Installing needs the owner's
+approval, is additive, and leaves no copy in this repository.
 
 ## Receipts
 

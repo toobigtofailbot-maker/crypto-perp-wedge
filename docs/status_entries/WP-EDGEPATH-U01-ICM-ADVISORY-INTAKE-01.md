@@ -9,6 +9,10 @@ cells through the unchanged native snapshot check, raw-source recheck and indepe
 deterministic external JSON file with a row for every listed cell. `--verify` and `load_verified` recompute the rows
 from the original inputs and refuse any difference. Usage: `tools/hermes/a1_shadow/README.md`, "Batch replay".
 
+Supplied paths are judged by form before any file operation, then walked from the root without following links. The first
+submitted head, `7102b3a49fdd8ada3e6a2c17c871711bcd9cd670`, did not do this: it could look up a link target or network name
+before refusing it. No leak was observed. A concurrent local writer can still race the check.
+
 `docs/ai/codex/EDGEPATH_ICM_SKILL_WORKFLOW.md` is the shared home for context layers, ordered skills, receipts and
 coherent XL scope. Existing guides link to it.
 
@@ -23,7 +27,9 @@ coherent XL scope. Existing guides link to it.
 
 ## Validation
 
-- New tests: 118 passed on Python 3.14.3 and 118 passed on Python 3.11, Windows. Linux: not run locally.
+- New tests: 198 passed and 3 skipped on Python 3.14.3 and on Python 3.11, Windows. The skips need FIFO files, which
+  Windows lacks. Linux: not run.
+- 72 of the new path cases fail on `7102b3a` and pass now.
 - Native A1 tests, unchanged: 36 passed, 1 skipped (`test_a1_native_graph.py` needs the isolated pinned worker).
 - Developer tools: code index 17, diff scope 133, verify 26, status snapshot 20, all passed.
 - With the new module removed, the new tests and the command fail.

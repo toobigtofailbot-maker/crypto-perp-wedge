@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,7 +14,6 @@ from pathlib import Path
 from tools.hermes.a1_shadow import contracts, snapshots
 from tools.hermes.a1_shadow.contracts import (
     Rejected,
-    check_path,
     closed,
     digest,
     encoded,
@@ -94,13 +94,85 @@ def verify_manifest(m):
     return m
 
 
+def volume(drive):
+    """What a Windows drive letter stands for. Asks the local device table, not the drive."""
+    import ctypes
+    target = ctypes.create_unicode_buffer(1024)
+    return target.value if ctypes.windll.kernel32.QueryDosDeviceW(drive, target, len(target)) else ""
+
+
+def local_path(value):
+    """Judge a supplied path by its text alone, before any file operation can touch it."""
+    raw = os.fspath(value)
+    require(raw and not re.search(r"[\x00-\x1f]", raw), "PATH_FORM")
+    require(".." not in re.split(r"[\\/:]", raw), "PATH_TRAVERSAL")
+    path = Path(raw).absolute()
+    for name in (raw, str(path)):  # The working folder may itself be a network path.
+        require(re.match(r"[\\/](?:[\\/]|\?\?)", name) is None, "NETWORK_PATH")
+    for part in path.parts[1:]:
+        require(not part.startswith("."), "EXTERNAL_ONLY")  # .git, .ssh and other tool-owned folders
+        if os.name == "nt":
+            require(re.search(r'[<>:"|?*]|[. ]$', part) is None, "PATH_FORM")
+            require(re.match(r"(?i)(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3]) *(?:\.|$)", part) is None,
+                    "PATH_FORM")
+    if os.name == "nt":
+        # Mapped and substituted drives name another location.
+        require(re.fullmatch(r"[A-Za-z]:", path.drive) is not None
+                and volume(path.drive).startswith("\\Device\\HarddiskVolume"), "NETWORK_PATH")
+    return path
+
+
+def peek(path):
+    """The entry's own metadata, never a link target's. None when nothing is there."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def linked(info):
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def lookup(path):
+    """Walk from the root down and stop at the first unsafe or missing part, so nothing below it is touched.
+
+    The native check_path tests the leaf first, so it is only safe on a path that has passed here.
+    shortcut: another local process can still swap a path between this check and the read; keep inputs
+    in a folder nobody else writes to, or move to handle-relative opens if that stops being true.
+    """
+    for part in (*reversed(path.parents), path):
+        info = peek(part)
+        if info is None:
+            return None
+        require(not linked(info), "PATH_INDIRECTION")
+        if part != path:
+            require(stat.S_ISDIR(info.st_mode), "NOT_A_FOLDER")
+            require(peek(part / ".git") is None, "EXTERNAL_ONLY")
+    return info
+
+
+def require_plain(info, reason):
+    require(info is not None and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, reason)
+
+
 def open_batch(path):
     """Read the manifest. Its own external folder is the only input root."""
-    path = Path(path).absolute()
-    for name in (str(path), os.path.realpath(path)):
-        require(not name.startswith(("\\\\", "//")), "NETWORK_PATH")
-    require(not any((p / ".git").exists() for p in path.parents), "EXTERNAL_ONLY")
+    path = local_path(path)
+    require_plain(lookup(path), "FILE_BOUND")
     return verify_manifest(read_json(path)), path.parent
+
+
+def cell_files(root, cell):
+    """Size of each expected file that exists. Refuses links and anything but an ordinary file."""
+    sizes = {}
+    for folder, name in (("snapshot_dir", "snapshot.json"), *(("snapshot_dir", r + ".raw.json") for r in RAW),
+                         ("packet_dir", "advisory.json")):
+        info = lookup(root / cell[folder] / name)
+        if info is not None:
+            require_plain(info, "RAW_SOURCE_BOUND" if name.endswith(".raw.json") else "FILE_BOUND")
+            sizes[name] = info.st_size
+    return sizes
 
 
 def check_inputs(root, cells):
@@ -108,18 +180,26 @@ def check_inputs(root, cells):
     folders = {root / c[name] for c in cells for name in ("snapshot_dir", "packet_dir")}
     listed = {os.path.normcase(p) for p in folders}
     for parent in {p.parent for p in folders}:
-        check_path(parent)
-        if parent.is_dir():
-            with os.scandir(parent) as entries:
-                for n, entry in enumerate(entries):
-                    require(n < MAX_LIST, "FOLDER_BOUND")
-                    artifacts = [Path(entry.path) / name for name in ("snapshot.json", "advisory.json")]
-                    require(os.path.normcase(entry.path) in listed
-                            or not any(p.exists() for p in artifacts), "UNEXPECTED_CELL")
-    files = [root / c["packet_dir"] / "advisory.json" for c in cells]
-    files += [root / c["snapshot_dir"] / name for c in cells
-              for name in ("snapshot.json", *(r + ".raw.json" for r in RAW))]
-    require(sum(p.stat().st_size for p in files if p.exists()) <= MAX_INPUT_BYTES, "BATCH_INPUT_BOUND")
+        info = lookup(parent)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            continue
+        with os.scandir(parent) as entries:
+            for n, entry in enumerate(entries):
+                require(n < MAX_LIST, "FOLDER_BOUND")
+                info = None if os.path.normcase(entry.path) in listed else peek(entry.path)
+                if info is None:
+                    continue
+                require(not linked(info), "UNEXPECTED_LINK")
+                if stat.S_ISDIR(info.st_mode):
+                    require(all(peek(Path(entry.path) / name) is None for name in ("snapshot.json", "advisory.json")),
+                            "UNEXPECTED_CELL")
+    total = 0
+    for cell in cells:
+        try:
+            total += sum(cell_files(root, cell).values())
+        except (Rejected, OSError):
+            continue  # read_cell checks again and reports this cell as a refused row.
+    require(total <= MAX_INPUT_BYTES, "BATCH_INPUT_BOUND")
 
 
 def validator_identity():
@@ -162,9 +242,9 @@ def read_cell(m, cell, root, prior):
     folder = root / cell["snapshot_dir"]
     snapshot_path, packet_path = folder / "snapshot.json", root / cell["packet_dir"] / "advisory.json"
     try:
+        present = cell_files(root, cell)
         for path, reason in ((snapshot_path, "MISSING_SNAPSHOT"), (packet_path, "MISSING_PACKET")):
-            check_path(path)
-            if not path.exists():
+            if path.name not in present:
                 return {**row, "disposition": "MISSING", "reason": reason}
         snapshot = verify_snapshot(read_json(snapshot_path))
         require(snapshot["synthetic"] is (m["mode"] == SYNTHETIC), "MODE_MISMATCH")
@@ -172,7 +252,7 @@ def read_cell(m, cell, root, prior):
             require(snapshot[key] == cell[key], "CELL_IDENTITY_MISMATCH")
         if m["mode"] == ARCHIVED:
             for name in RAW:
-                require((folder / (name + ".raw.json")).exists(), "MISSING_RAW_SOURCE")
+                require(name + ".raw.json" in present, "MISSING_RAW_SOURCE")
             snapshots.recheck_raw(snapshot, folder)
             row["raw_rechecked"] = True
         packet = read_json(packet_path)
@@ -229,11 +309,13 @@ def intake(manifest_path):
 
 def load_verified(manifest_path, observations_path):
     """Consumer entry point: return rows recomputed from the original inputs, or refuse."""
-    path = Path(observations_path).absolute()
+    path, manifest_path = local_path(observations_path), local_path(manifest_path)
+    require_plain(lookup(path), "FILE_BOUND")
     claimed = read_json(path)
     rebuilt = intake(manifest_path)
     require(isinstance(claimed, dict) and claimed.get("schema") == OBSERVATIONS, "OBSERVATIONS_VERSION")
     require(claimed.get("validator") == rebuilt["validator"], "VALIDATOR_CHANGED")
+    require_plain(lookup(path), "FILE_BOUND")
     require(path.read_bytes() == encoded(rebuilt), "OBSERVATIONS_MISMATCH")
     return rebuilt
 
@@ -245,18 +327,20 @@ def main(argv=None):
     p.add_argument("--output", required=True, help="new external file")
     args = p.parse_args(argv)
     try:
-        output = Path(args.output).absolute()
-        require(not os.path.realpath(output).startswith(("\\\\", "//")), "NETWORK_PATH")
-        require(not output.exists(), "OUTPUT_EXISTS")
-        if args.verify:
-            batch = load_verified(args.manifest, args.verify)
+        # Judge every supplied path by form before the first one is looked up.
+        output, manifest = local_path(args.output), local_path(args.manifest)
+        verify = None if args.verify is None else local_path(args.verify)
+        require(lookup(output) is None, "OUTPUT_EXISTS")
+        if verify is not None:
+            batch = load_verified(manifest, verify)
             result = {"schema": RECEIPT, "not_authority": True, "reproduced": True, "batch_id": batch["batch_id"],
                       "evidence_class": batch["evidence_class"], "manifest_sha256": batch["manifest_sha256"],
                       "observations_sha256": batch["content_sha256"], "validator": batch["validator"],
                       "counts": batch["counts"]}
             result["content_sha256"] = digest(result)
         else:
-            result = intake(args.manifest)
+            result = intake(manifest)
+        require(lookup(output) is None, "OUTPUT_EXISTS")
         write_json(output, result)
     except (Rejected, *BAD_INPUT) as exc:
         reason = str(exc) if isinstance(exc, Rejected) else "MALFORMED_OR_UNAVAILABLE_INPUT"

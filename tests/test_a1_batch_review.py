@@ -5,6 +5,8 @@ batch is declared CONTROLLED_FIXTURE and never counts as an authentic observatio
 """
 from __future__ import annotations
 
+import builtins
+import io
 import json
 import os
 import shutil
@@ -438,6 +440,268 @@ def test_network_and_repository_locations_are_refused(archive, tmp_path, capsys)
     inside = REPO / "a1-batch-must-not-exist.json"
     assert review.main(["--manifest", str(archive.path), "--output", str(inside)]) == 2
     assert not inside.exists() and "EXTERNAL_ONLY" in capsys.readouterr().out
+
+
+# F06: no file operation may reach a path before it is validated
+
+def touched(monkeypatch):
+    """Record every path-taking file operation, by name and by the exact path given."""
+    seen = []
+
+    def watch(owner, name):
+        real = getattr(owner, name)
+
+        def call(path, *args, **kwargs):
+            text = str(path) if isinstance(path, int) else os.path.normcase(os.fspath(path))
+            seen.append((name, text))
+            # Even a regression must not reach a network name from this test.
+            assert "blocked.invalid" not in text, "FORBIDDEN_PATH_REACHED"
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(owner, name, call)
+
+    for name in ("stat", "lstat", "scandir", "listdir", "open", "readlink"):
+        watch(os, name)
+    for name in ("exists", "lexists", "isfile", "isdir", "islink", "realpath"):
+        watch(os.path, name)
+    watch(io, "open")
+    watch(builtins, "open")
+    return seen
+
+
+def followed(seen, link):
+    """Operations that reached the link target. Reading the link's own metadata is allowed."""
+    link = os.path.normcase(link)
+    return [(op, path) for op, path in seen
+            if path.startswith(link + os.sep) or (path == link and op not in ("lstat", "lexists", "islink"))]
+
+
+def test_recorder_sees_a_followed_link(tmp_path, tmp_path_factory, monkeypatch):
+    link_folder(tmp_path_factory.mktemp("target"), tmp_path / "link")
+    seen = touched(monkeypatch)
+    (tmp_path / "link").exists()
+    assert followed(seen, tmp_path / "link")
+    seen.clear()
+    (tmp_path / "link" / "x").is_file()
+    assert followed(seen, tmp_path / "link")
+
+
+@pytest.mark.parametrize("which", ["snapshot_dir", "packet_dir"])
+@pytest.mark.parametrize("archived", [False, True])
+def test_listed_link_is_refused_without_touching_its_target(tmp_path, tmp_path_factory, monkeypatch, which, archived):
+    batch = Batch(tmp_path, PAIR, archived)
+    folder = batch.root / batch.manifest["cells"][0][which]
+    moved = tmp_path_factory.mktemp("target") / "cell"
+    shutil.move(folder, moved)
+    link_folder(moved, folder)
+    seen = touched(monkeypatch)
+    bad, good = review.intake(batch.path)["cells"]
+    assert followed(seen, folder) == []
+    assert (bad["disposition"], bad["reason"]) == ("REFUSED", "PATH_INDIRECTION")
+    assert good["disposition"] == "VERIFIED_REVIEW_QUEUE_ONLY"
+
+
+def test_unlisted_link_refuses_the_batch_without_touching_its_target(archive, tmp_path_factory, monkeypatch):
+    link = archive.root / "run" / "ADAUSDT-0"
+    link_folder(tmp_path_factory.mktemp("target"), link)
+    seen = touched(monkeypatch)
+    with pytest.raises(Rejected) as caught:
+        review.intake(archive.path)
+    assert followed(seen, link) == [] and str(caught.value) == "UNEXPECTED_LINK"
+
+
+def test_linked_shared_parent_refuses_the_batch_without_touching_its_target(archive, tmp_path_factory, monkeypatch):
+    link, moved = archive.root / "snapshots", tmp_path_factory.mktemp("target") / "snapshots"
+    shutil.move(link, moved)
+    link_folder(moved, link)
+    seen = touched(monkeypatch)
+    with pytest.raises(Rejected, match="PATH_INDIRECTION"):
+        review.intake(archive.path)
+    assert followed(seen, link) == []
+
+
+@pytest.mark.parametrize("role", ["manifest", "verify", "output"])
+def test_supplied_path_below_a_link_is_never_followed(archive, tmp_path_factory, monkeypatch, capsys, role):
+    out, target = tmp_path_factory.mktemp("out"), tmp_path_factory.mktemp("target")
+    rows = archive.run()
+    for name in ("manifest.json", "verify.json"):
+        put(target / name, archive.manifest if name == "manifest.json" else rows)
+    put(out / "verify.json", rows)
+    link = out / "link"
+    link_folder(target, link)
+    paths = {"manifest": archive.path, "verify": out / "verify.json", "output": out / "output.json"}
+    paths[role] = link / f"{role}.json"
+    seen = touched(monkeypatch)
+    code = review.main([x for k, v in paths.items() for x in (f"--{k}", str(v))])
+    assert followed(seen, link) == [] and code == 2 and "PATH_INDIRECTION" in capsys.readouterr().out
+    assert not (target / "output.json").exists()
+
+
+@pytest.mark.parametrize("name", ["snapshot.json", "klines.raw.json", "advisory.json"])
+def test_linked_file_is_refused_without_touching_its_target(archive, tmp_path_factory, monkeypatch, name):
+    link = archive.file(0, name)
+    moved = tmp_path_factory.mktemp("target") / name
+    shutil.move(link, moved)
+    try:
+        link.symlink_to(moved)
+    except OSError:  # Windows without the symlink right: a junction in the file's place is the same reparse case.
+        link_folder(moved.parent, link)
+    seen = touched(monkeypatch)
+    row = review.intake(archive.path)["cells"][0]
+    assert followed(seen, link) == [] and (row["disposition"], row["reason"]) == ("REFUSED", "PATH_INDIRECTION")
+
+
+FORMS = {
+    "unc": ("\\\\blocked.invalid\\share\\x.json", "NETWORK_PATH"),
+    "unc_slash": ("//blocked.invalid/share/x.json", "NETWORK_PATH"),
+    "unc_mixed": ("\\/blocked.invalid\\share/x.json", "NETWORK_PATH"),
+    "unc_long": ("\\\\?\\UNC\\blocked.invalid\\share\\x.json", "NETWORK_PATH"),
+    "unc_long_slash": ("//?/UNC/blocked.invalid/share/x.json", "NETWORK_PATH"),
+    "device": ("\\\\.\\pipe\\blocked.invalid", "NETWORK_PATH"),
+    "nt_object": ("\\??\\UNC\\blocked.invalid\\share\\x.json", "NETWORK_PATH"),
+    "traversal": ("../blocked.invalid/x.json", "PATH_TRAVERSAL"),
+    "traversal_inside": ("{root}/a/../blocked.invalid/x.json", "PATH_TRAVERSAL"),
+    "hidden": ("{root}/.blocked.invalid/x.json", "EXTERNAL_ONLY"),
+    "control": ("{root}/blocked.invalid\0/x.json", "PATH_FORM"),
+    "empty": ("", "PATH_FORM"),
+}
+if os.name == "nt":
+    FORMS |= {
+        "stream": ("{root}/blocked.invalid:x.json", "PATH_FORM"),
+        "drive_relative": ("C:..\\blocked.invalid", "PATH_TRAVERSAL"),
+        "reserved": ("{root}/blocked.invalid/NUL.json", "PATH_FORM"),
+        "trailing_dot": ("{root}/blocked.invalid./x.json", "PATH_FORM"),
+    }
+
+
+@pytest.mark.parametrize("role", ["manifest", "verify", "output"])
+@pytest.mark.parametrize("form", FORMS)
+def test_bad_path_form_is_refused_before_any_file_operation(archive, tmp_path_factory, monkeypatch, capsys, role, form):
+    out = tmp_path_factory.mktemp("out")
+    text, reason = FORMS[form]
+    paths = {"manifest": str(archive.path), "verify": str(out / "rows.json"), "output": str(out / "receipt.json")}
+    put(out / "rows.json", archive.run())
+    paths[role] = text.replace("{root}", str(archive.root))
+    seen = touched(monkeypatch)
+    assert review.main([x for k, v in paths.items() for x in (f"--{k}", v)]) == 2
+    assert seen == [] and f'"{reason}"' in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drive letters")
+@pytest.mark.parametrize("device", ["\\Device\\Mup\\;Z:0\\host\\share", "\\??\\C:\\repo", ""])
+def test_mapped_or_substituted_drive_is_refused(archive, monkeypatch, device):
+    monkeypatch.setattr(review, "volume", lambda _drive: device)
+    seen = touched(monkeypatch)
+    with pytest.raises(Rejected, match="NETWORK_PATH"):
+        review.intake(archive.path)
+    assert seen == []
+
+
+@pytest.mark.parametrize("marker", ["folder", "file"])
+@pytest.mark.parametrize("role", ["manifest", "verify", "output"])
+def test_repository_location_is_refused_unopened(archive, tmp_path_factory, monkeypatch, capsys, role, marker):
+    out, repo = tmp_path_factory.mktemp("out"), tmp_path_factory.mktemp("repo")
+    (repo / "data").mkdir()
+    if marker == "folder":
+        (repo / ".git").mkdir()
+    else:
+        (repo / ".git").write_text("gitdir: elsewhere")
+    rows = archive.run()
+    put(repo / "data" / "manifest.json", archive.manifest)
+    put(repo / "data" / "verify.json", rows)
+    put(out / "verify.json", rows)
+    paths = {"manifest": archive.path, "verify": out / "verify.json", "output": out / "output.json"}
+    paths[role] = repo / "data" / f"{role}.json"
+    seen = touched(monkeypatch)
+    assert review.main([x for k, v in paths.items() for x in (f"--{k}", str(v))]) == 2
+    assert not [s for s in seen if s[1].startswith(os.path.normcase(repo / "data") + os.sep)]
+    assert "EXTERNAL_ONLY" in capsys.readouterr().out and not (repo / "data" / "output.json").exists()
+
+
+@pytest.mark.parametrize("name", ["snapshot.json", "klines.raw.json", "advisory.json"])
+@pytest.mark.parametrize("kind", ["hardlink", "folder", "fifo"])
+def test_hardlink_or_nonregular_input_is_never_opened(archive, tmp_path_factory, monkeypatch, name, kind):
+    path = archive.file(0, name)
+    if kind == "hardlink":
+        os.link(path, tmp_path_factory.mktemp("target") / name)
+    elif kind == "folder":
+        path.unlink()
+        path.mkdir()
+    elif hasattr(os, "mkfifo"):
+        path.unlink()
+        os.mkfifo(path)
+    else:
+        pytest.skip("no FIFO on this platform")
+    seen = touched(monkeypatch)
+    bad, good = review.intake(archive.path)["cells"]
+    assert ("open", os.path.normcase(path)) not in seen
+    assert (bad["disposition"], bad["reason"]) == ("REFUSED", "RAW_SOURCE_BOUND" if "raw" in name else "FILE_BOUND")
+    assert good["disposition"] == "VERIFIED_REVIEW_QUEUE_ONLY"
+
+
+def test_file_in_place_of_a_cell_folder_is_one_refused_row(archive):
+    folder = archive.root / archive.manifest["cells"][0]["packet_dir"]
+    shutil.rmtree(folder)
+    folder.write_text("x")
+    bad, good = archive.run()["cells"]
+    assert (bad["disposition"], bad["reason"]) == ("REFUSED", "NOT_A_FOLDER")
+    assert good["disposition"] == "VERIFIED_REVIEW_QUEUE_ONLY"
+
+
+def test_size_bound_refuses_before_any_cell_is_opened(archive, monkeypatch):
+    monkeypatch.setattr(review, "MAX_INPUT_BYTES", 100)
+    seen = touched(monkeypatch)
+    with pytest.raises(Rejected, match="BATCH_INPUT_BOUND"):
+        review.intake(archive.path)
+    assert {path for op, path in seen if op == "open"} == {os.path.normcase(archive.path)}
+
+
+def test_dangling_link_output_is_refused(archive, tmp_path_factory, capsys):
+    out, gone = tmp_path_factory.mktemp("out"), tmp_path_factory.mktemp("target") / "gone"
+    gone.mkdir()
+    link_folder(gone, out / "rows.json")
+    gone.rmdir()
+    assert review.main(["--manifest", str(archive.path), "--output", str(out / "rows.json")]) == 2
+    assert "PATH_INDIRECTION" in capsys.readouterr().out and not gone.exists()
+
+
+GUARD = """
+import json, runpy, socket, sys
+seen = []
+def hook(event, args):
+    if event.startswith(("socket.connect", "socket.getaddrinfo", "socket.gethostby", "socket.sendto", "urllib.")):
+        seen.append(event)
+        raise OSError("NETWORK_DENIED")
+    if event in ("subprocess.Popen", "os.system", "os.startfile", "os.exec", "os.posix_spawn"):
+        seen.append(["child", args[1] if event == "subprocess.Popen" else event])
+sys.addaudithook(hook)
+if sys.argv[1] == "CONTROL":
+    try:
+        socket.create_connection(("127.0.0.1", 9), 1)
+    except OSError as exc:
+        seen.append(str(exc))
+else:
+    sys.argv[0] = "a1_batch_review"
+    try:
+        runpy.run_module("tools.research_advisory.a1_batch_review", run_name="__main__")
+    except SystemExit as exc:
+        seen.append(exc.code)
+print("AUDIT" + json.dumps(seen), file=sys.stderr)
+"""
+
+
+def guarded(*args):
+    done = subprocess.run([sys.executable, "-B", "-c", GUARD, *map(str, args)], cwd=REPO, capture_output=True,
+                          text=True, timeout=60, check=True)
+    return json.loads(done.stderr.rsplit("AUDIT", 1)[1])
+
+
+def test_whole_command_makes_no_network_call(archive, tmp_path_factory):
+    out = tmp_path_factory.mktemp("out")
+    assert "NETWORK_DENIED" in guarded("CONTROL")
+    for extra in (["--output", out / "rows.json"], ["--verify", out / "rows.json", "--output", out / "receipt.json"]):
+        child, code = guarded("--manifest", archive.path, *extra)
+        assert code == 0 and child[0] == "child" and "rev-parse" in str(child[1])
+    assert guarded("--manifest", "../m.json", "--output", out / "none.json") == [2]
 
 
 # F05: command round trip, replay and tampering

@@ -50,7 +50,7 @@ def _metadata(repo, symbol, clock):
         (repo / name).write_text(json.dumps(payload), encoding="utf-8")
 
 
-def _objects(repo, symbol, clock, *, historical=False):
+def _objects(repo, symbol, clock, *, historical=False, fixture_rows=None):
     folder = repo / (M1_REAL_ROOT + "sources/generated" if historical else M1_ROOT + "source")
     folder.mkdir(parents=True)
     common = {"classification": "TEST_ONLY", "instrument": symbol, "epoch_id": f"TEST-EPOCH-{symbol}"}
@@ -63,6 +63,10 @@ def _objects(repo, symbol, clock, *, historical=False):
                      closed, 10, ts + step - 1, 0, 0, 0, 0, 0])
     events = [{"symbol": symbol, "fundingTime": ts, "fundingRate": "0.0003"}
               for ts in range(START, END, FUNDING_STEP)]
+    if fixture_rows is not None:
+        if historical:
+            raise ValueError("TEST_ONLY injection")
+        bars, events = fixture_rows
     out = []
     for role, payload in (
         ("ohlcv_input", common | {"timeframe": clock, "rows": bars}),
@@ -79,7 +83,10 @@ def _objects(repo, symbol, clock, *, historical=False):
 
 def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
                protected_start=END + 10 * 86_400_000, historical=False,
-               native_parent=None, source_transform=None):
+               native_parent=None, source_transform=None, fixture_rows=None, fixture_window=None,
+               fixture_trend=None):
+    if historical and any(v is not None for v in (fixture_rows, fixture_window, fixture_trend)):
+        raise ValueError("TEST_ONLY injection")
     repo, intent, envelope, request = fixture_inputs(tmp_path)
     _metadata(repo, symbol, clock)
     spec_path, vm_path, sweep_path = SPEC, VM, SWEEP
@@ -105,10 +112,10 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
         (repo / vm_path).write_text(json.dumps(vm))
         (repo / sweep_path).write_text(json.dumps(sweep))
     (repo / ".gitignore").write_text("/.cpw/\n/scratch/\n", encoding="utf-8")
-    objects = _objects(repo, symbol, clock, historical=historical)
+    objects = _objects(repo, symbol, clock, historical=historical, fixture_rows=fixture_rows)
     version = M1_REAL_VERSION if historical else M1_VERSION
     source_class = M1_REAL_SOURCE_CLASS if historical else M1_SOURCE_CLASS
-    window = {"start_ms": START, "end_ms": END}
+    window = fixture_window or {"start_ms": START, "end_ms": END}
     source_fields = {
         "schema_version": M1_VERSION, "classification": "TEST_ONLY", "instrument": symbol,
         "timeframe": clock, "venue": "Binance USDT-M", "market_type": "perpetual",
@@ -159,6 +166,10 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
         domains = [dict(name=p["name"], kind="int", required=True, low=min(p["allowed_values"]),
                         high=max(p["allowed_values"]), step=p["allowed_values"][1] - p["allowed_values"][0], choices=[])
                    for p in parameters]
+    if fixture_trend is not None:
+        if fixture_trend not in (100, 200) or native_parent is not None:
+            raise ValueError("unsupported fixture domain")
+        domains[-1].update(low=fixture_trend, high=fixture_trend)
     env = envelope.model_dump(mode="json")
     env["repo_sha"] = head
     env["surface"].update(instruments=[symbol], timeframes=[clock], strategy_spec_ids=[spec_id],
@@ -169,6 +180,11 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
                                 "evidence": binding(CELL_PATH)}]
     split = policy["split_protocols"][0]
     split.update(development_data_ref=source.identity, development_window="2021-01-01T00:00:00Z/2021-01-11T00:00:00Z")
+    if fixture_window is not None:
+        from datetime import UTC, datetime
+        split["development_window"] = "/".join(
+            datetime.fromtimestamp(window[k]/1000, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for k in ("start_ms", "end_ms"))
     env["content_sha256"] = envelope_hash(env)
     envelope = validate_envelope(env, repo_sha=head)
     intent_raw = intent.model_dump(mode="json")

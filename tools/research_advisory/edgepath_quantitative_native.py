@@ -1,0 +1,115 @@
+"""Only verified U03 fixture results may select a native TEST_ONLY subdomain."""
+from hashlib import sha256
+import json
+
+from tools.hermes.a1_shadow.contracts import require, digest, encoded
+from tools.research_autonomy import historical_source_gate as gate
+from tools.research_autonomy.contract_builder import contract_from_payload
+from tools.research_autonomy.handoff import validate_handoff, replay_handoff
+from tools.research_autonomy.m1_source import M1_VERSION, M1_ROOT, M1Source
+from tools.research_factory.evidence import verify_m1_fixture_population
+from tools.research_factory.manual_loop import manual_research_loop
+from .edgepath_quantitative_review import load_verified
+
+
+def choice(verified, symbol, clock):
+    matches = [t for t in verified.report["trials"] if t["state"] == "SELECTED"
+               and t["candidate"]["key"][0::2] == [symbol, clock]]
+    require(len(matches) == 1, "NO_COMPATIBLE_CANDIDATE")
+    trial = matches[0]
+    graph = trial["candidate"]["graph"]
+    require(graph in (["bar_return"], ["bar_return", "funding_realized_rate"]), "UNSUPPORTED_NATIVE_STRUCTURE")
+    trend = 100 if len(graph) == 1 else 200
+    return trial["id"], trend
+
+
+def source_hashes(verified, symbol, clock):
+    bars, events = verified.sources[symbol, clock]
+    common = dict(classification="TEST_ONLY", instrument=symbol, epoch_id=f"TEST-EPOCH-{symbol}")
+    def identity(data):
+        return "sha256:" + sha256(json.dumps(data).encode()).hexdigest()
+    return identity(dict(common, timeframe=clock, rows=bars)), identity(dict(common, rows=events))
+
+
+def check(verified, request, handoff, custody, repo):
+    handoff = validate_handoff(handoff)
+    require(type(custody) is gate.HistoricalLease and type(custody.request) is gate.M1Request
+            and custody._root == repo.resolve(strict=True) and custody.receipt is None
+            and custody.study is None and custody._leases, "FIXTURE_LEASE")
+    native = custody.request
+    source = native.source
+    contract = contract_from_payload(handoff.frozen_contract.model_dump(mode="json"))
+    require(type(source) is M1Source and contract.data_version == M1_VERSION
+            and contract.contract_hash == handoff.contract_hash == native.contract_hash
+            and contract.data_identity == source.identity == native.data_identity
+            and contract.repo_sha == native.repo_sha and contract.strategy_spec_id == "STRAT-SPEC-0003"
+            and handoff.resulting_denominator == handoff.requested_wave_count == 2, "CONTRACT")
+    candidate, trend = choice(verified, source.instrument, source.timeframe)
+    require((source.ohlcv_sha256, source.funding_sha256) ==
+            source_hashes(verified, source.instrument, source.timeframe), "SOURCE_BYTES")
+    require((source.effective_window.start_ms, source.effective_window.end_ms) ==
+            (request["start_ms"], request["end_ms"]), "SOURCE_WINDOW")
+    require(source.costs.model_dump() == dict(qualification="TEST_ONLY", fee_bps_taker=5,
+            fee_bps_maker=2, slippage_bps=3, funding_notional="entry_price"), "COSTS")
+    domains = {p.name: (p.low, p.high, p.step) for p in handoff.frozen_contract.parameter_space}
+    require(domains == {"center_lookback_bars": (50,100,50), "vol_lookback_bars": (30,50,20),
+                       "trend_lookback_bars": (trend,trend,100)}, "DOMAIN")
+    require(all(p.params.get("trend_lookback_bars") == trend for p in handoff.proposal_records
+                if p.status == "ACCEPTED_FOR_SCIENTIFIC_EXECUTION"), "PROPOSAL")
+    require(native.search_id == contract.search_id and native.campaign_id == contract.campaign_id
+            and native.strategy_spec_hash == contract.strategy_spec_hash
+            and native.envelope_sha256 == contract.envelope_content_sha256, "CUSTODY_BINDING")
+    custody.verify_unchanged()
+    replay_handoff(handoff, store=custody._gate.store, repo_root=repo)
+    return contract, candidate
+
+
+def consume(*, request, inputs, runtime, output, handoff, custody, repo, created_at_utc,
+            human_invocation=False):
+    require(human_invocation is True, "DEFAULT_OFF")
+    require(type(custody) is gate.HistoricalLease and type(custody.request) is gate.M1Request
+            and custody.receipt is None and custody._leases, "FIXTURE_LEASE")
+    verified = load_verified(request, inputs, runtime, output)
+    contract, candidate = check(verified, request, handoff, custody, repo)
+    result = manual_research_loop(store=custody._gate.store, handoff=handoff, repo_root=repo,
+                                  preparation_root=repo / M1_ROOT / "prepared",
+                                  output_root=repo / M1_ROOT / "outputs", created_at_utc=created_at_utc,
+                                  human_invocation=True, custody=custody)
+    return feedback_for(verified, candidate, contract, handoff, custody._gate, result), result
+
+
+def feedback_for(verified, candidate, contract, handoff, reader, result):
+    feedback = dict(schema="cpw_u03_native_feedback_v1", candidate=candidate,
+                    review=verified.report["content_sha256"], contract=contract.contract_hash,
+                    handoff=handoff.content_sha256, disposition=result["disposition"],
+                    runner_calls=result["runner_calls"], real_scientific_trials=0, qualification="UNKNOWN")
+    if result["runner_calls"]:
+        observation = result["fixture_observation"]
+        count = verify_m1_fixture_population(reader, contract, result["prepared"], observation)
+        require(count == 2 and observation["real_scientific_trials"] == 0, "DENOMINATOR")
+        feedback.update(source=observation["execution"]["source"],
+                        mapping=observation["execution"]["mapping_sha256"],
+                        population=observation["population_sha256"],
+                        custody=digest(observation["custody_receipt"]), count=count,
+                        variants=[dict(id=r["variant_id"], status=r["outcome_category"], metrics=r["metrics"])
+                                  for r in observation["population"]["variant_result_rows"]])
+    feedback["content_sha256"] = digest(feedback)
+    return feedback
+
+
+def verify_feedback(*, request, inputs, runtime, output, handoff, reader, result, expected):
+    """Read-only replay against durable native custody, without a new lease or dispatch."""
+    verified = load_verified(request, inputs, runtime, output)
+    handoff = validate_handoff(handoff)
+    contract = contract_from_payload(handoff.frozen_contract.model_dump(mode="json"))
+    require(result["runner_calls"] == 1, "NO_NATIVE_POPULATION")
+    source = M1Source.model_validate_json(encoded(result["fixture_observation"]["execution"]["source"]))
+    candidate, trend = choice(verified, source.instrument, source.timeframe)
+    require((source.ohlcv_sha256, source.funding_sha256) ==
+            source_hashes(verified, source.instrument, source.timeframe), "SOURCE_BYTES")
+    require(all(p.params.get("trend_lookback_bars") == trend for p in handoff.proposal_records
+                if p.status == "ACCEPTED_FOR_SCIENTIFIC_EXECUTION"), "PROPOSAL")
+    replay_handoff(handoff, store=reader.store, repo_root=reader.root)
+    actual = feedback_for(verified, candidate, contract, handoff, reader, result)
+    require(encoded(actual) == encoded(expected), "FEEDBACK_MISMATCH")
+    return actual

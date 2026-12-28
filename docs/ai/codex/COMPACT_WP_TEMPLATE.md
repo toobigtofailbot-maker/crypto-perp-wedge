@@ -109,6 +109,9 @@ Every compact WP must include:
 - Final changed-file set.
 - Any package-specific allowed exceptions.
 
+- EdgePath packages: a finite path list with no wildcard, one writer, branch, PR and
+  evidence ZIP, and skill receipts, per `docs/ai/codex/EDGEPATH_ICM_SKILL_WORKFLOW.md`.
+
 ## 7. Forbidden Scope
 - Protected paths and forbidden artifact/code/tooling families.
 - Explicit non-authority for runtime, schemas, validators, query layer, configs, data, and dependencies when applicable.

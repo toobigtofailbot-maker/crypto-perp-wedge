@@ -31,7 +31,7 @@ Core rules:
 
 - Repo truth wins over memory, chat summaries, handoffs, and assumptions.
 - Current merged state wins over stale local context.
-- Execute narrow, mergeable work packages only.
+- Execute narrow, mergeable work packages only. For EdgePath packages, `docs/ai/codex/EDGEPATH_ICM_SKILL_WORKFLOW.md` defines the ordered skill start, receipts and when a coherent XL package is still narrow.
 - Do not redesign architecture during execution work.
 - Do not broaden scope to be helpful.
 - Protected runtime boundaries stay protected unless the package explicitly authorizes the change.

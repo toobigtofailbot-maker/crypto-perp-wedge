@@ -38,6 +38,8 @@ Map the fields to the locked budget: P0 is `Read first` plus `Read for this
 package`; P1 is `Read only if blocked` plus `Search terms if paths changed`; P2
 is `Do not read / do not touch`.
 
+For EdgePath packages, `docs/ai/codex/EDGEPATH_ICM_SKILL_WORKFLOW.md` maps P0/P1/P2 onto context layers L0-L4 and requires actual skill receipts.
+
 The read-path router and Context Budget reduce wrong-file reading. They do not reduce startup-anchor obligations, repo-truth inspection, validation, changed-file inspection, or stop-condition investigation.
 
 ## Context hygiene rules

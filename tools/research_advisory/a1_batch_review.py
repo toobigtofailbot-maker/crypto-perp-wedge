@@ -101,6 +101,13 @@ def volume(drive):
     return target.value if ctypes.windll.kernel32.QueryDosDeviceW(drive, target, len(target)) else ""
 
 
+def long_name(path):
+    """The real name behind a Windows short name such as SSH~1. Reads the parent folder, not the entry."""
+    import ctypes
+    name = ctypes.create_unicode_buffer(32768)
+    return Path(name.value).name if ctypes.windll.kernel32.GetLongPathNameW(str(path), name, len(name)) else "."
+
+
 def local_path(value):
     """Judge a supplied path by its text alone, before any file operation can touch it."""
     raw = os.fspath(value)
@@ -146,6 +153,8 @@ def lookup(path):
         if info is None:
             return None
         require(not linked(info), "PATH_INDIRECTION")
+        if os.name == "nt" and "~" in part.name:
+            require(not long_name(part).startswith("."), "EXTERNAL_ONLY")
         if part != path:
             require(stat.S_ISDIR(info.st_mode), "NOT_A_FOLDER")
             require(peek(part / ".git") is None, "EXTERNAL_ONLY")
@@ -153,7 +162,8 @@ def lookup(path):
 
 
 def require_plain(info, reason):
-    require(info is not None and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, reason)
+    online_only = getattr(info, "st_file_attributes", 0) & 0x441000  # offline or recall: reading would download it
+    require(info is not None and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not online_only, reason)
 
 
 def open_batch(path):

@@ -11,9 +11,11 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -594,6 +596,41 @@ def test_mapped_or_substituted_drive_is_refused(archive, monkeypatch, device):
     with pytest.raises(Rejected, match="NETWORK_PATH"):
         review.intake(archive.path)
     assert seen == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="short names")
+@pytest.mark.parametrize("role", ["manifest", "verify", "output"])
+@pytest.mark.parametrize("folder", [".hidden-tool-folder", "ordinary-long-folder"])
+def test_short_name_cannot_hide_a_dot_folder(archive, tmp_path_factory, monkeypatch, capsys, role, folder):
+    import ctypes
+    out = tmp_path_factory.mktemp("out")
+    (out / folder).mkdir()
+    rows = archive.run()
+    put(out / "verify.json", rows)
+    put(out / folder / "verify.json", rows)
+    short = ctypes.create_unicode_buffer(1024)
+    ctypes.windll.kernel32.GetShortPathNameW(str(out / folder), short, len(short))
+    if "~" not in Path(short.value).name:
+        pytest.skip("this volume keeps no short names")
+    if role == "manifest":  # The manifest's folder is the input root, so the whole batch sits below the name.
+        shutil.copytree(archive.root, out / folder, dirs_exist_ok=True)
+    paths = {"manifest": archive.path, "verify": out / "verify.json", "output": out / "output.json"}
+    paths[role] = Path(short.value) / f"{role}.json"
+    seen = touched(monkeypatch)
+    code = review.main([x for k, v in paths.items() for x in (f"--{k}", str(v))])
+    if folder.startswith("."):
+        assert code == 2 and "EXTERNAL_ONLY" in capsys.readouterr().out
+        assert not [s for s in seen if s[1].startswith(os.path.normcase(short.value) + os.sep)]
+    else:
+        assert code == 0
+
+
+@pytest.mark.parametrize("flag", [0x1000, 0x40000, 0x400000])
+def test_online_only_file_is_refused(flag):
+    info = dict(st_mode=stat.S_IFREG, st_nlink=1)
+    review.require_plain(SimpleNamespace(**info, st_file_attributes=0x20), "FILE_BOUND")
+    with pytest.raises(Rejected, match="FILE_BOUND"):
+        review.require_plain(SimpleNamespace(**info, st_file_attributes=flag), "FILE_BOUND")
 
 
 @pytest.mark.parametrize("marker", ["folder", "file"])

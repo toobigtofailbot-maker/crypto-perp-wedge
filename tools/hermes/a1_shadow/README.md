@@ -161,7 +161,9 @@ The manifest's folder is the only input root. Every field is required and unknow
 - List every cell found beside the listed ones. An unlisted sibling, or any unlisted link, refuses the batch.
 - Manifest, `--verify` and `--output` paths must be plain local paths outside any repository. Network, device, mapped or
   substituted drive, `..` and dot-folder paths are refused before any file is touched. Links are never followed: a linked
-  cell is one refused row. Inputs must be ordinary files without extra hard links.
+  cell is one refused row. Inputs must be ordinary files on this computer, without extra hard links; online-only cloud
+  files are refused.
+- On Linux a mounted network share looks like a local folder and is not detected. Do not use one.
 - Keep inputs in a folder that nothing else writes to. Another local process could still swap a path between the check
   and the read.
 - Each cell ends as `VERIFIED_REVIEW_QUEUE_ONLY`, `VERIFIED_HOLD`, `REFUSED` or `MISSING`. Token counts are cumulative

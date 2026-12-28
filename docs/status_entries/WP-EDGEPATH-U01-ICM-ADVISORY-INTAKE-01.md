@@ -1,6 +1,6 @@
 # WP-EDGEPATH-U01-ICM-ADVISORY-INTAKE-01
 
-Tier: T2 conservative. Base: `4ff048cafb0238ebfebd3deed29d21c99e0748aa`. PR: PR_URL_PLACEHOLDER
+Tier: T2 conservative. Base: `4ff048cafb0238ebfebd3deed29d21c99e0748aa`. PR: https://github.com/toobigtofailbot-maker/crypto-perp-wedge/pull/779
 
 ## Capability
 

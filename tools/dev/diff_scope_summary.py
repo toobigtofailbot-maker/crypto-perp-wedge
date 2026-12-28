@@ -239,6 +239,14 @@ def _authorized_path_scope_rejection(
     if path == exact_path and scope == exact_scope and authorized_package == package:
         return None
 
+    if normalized_scope == "wp-laneb-b1-native-binance-usdm-testnet":
+        if (scope != "wp-laneb-b1-native-binance-usdm-testnet"
+                or authorized_package != "WP-LANEB-B1-NATIVE-BINANCE-USDM-TESTNET"):
+            return "B1 requires its exact package and scope"
+        if path == "src/execution/nautilus_binance_testnet.py":
+            return None
+        return "B1 scope permits only its exact native DEMO module"
+
     if normalized_scope == "cpw-laneb-multisymbol-native-portfolio-01":
         if (scope != "cpw-laneb-multisymbol-native-portfolio-01"
                 or authorized_package != "CPW-LANEB-MULTISYMBOL-NATIVE-PORTFOLIO-01"):
@@ -368,6 +376,10 @@ def _authorized_general_paths(
 
     for raw_path in authorized_paths:
         path = _normalize_path(raw_path)
+        if scope.lower() == "wp-laneb-b1-native-binance-usdm-testnet" and (
+                raw_path != path or list(authorized_paths).count(raw_path) != 1):
+            rejected.append({"path": path, "scope": scope, "reason": "B1 requires unique exact paths"})
+            continue
         if path not in changed_set:
             rejected.append({"path": path, "scope": scope, "reason": "path not changed"})
             continue

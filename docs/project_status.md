@@ -21,6 +21,11 @@ Startup read order:
 
 ## Current Phase / Repo State
 
+- `WP-EDGEPATH-U02-PASSIVE-MARKET-DATA-OBSERVATION-01` adds a manual, offline, noncanonical
+  sealing and replay path for public market messages, with one reviewed row per market, clock
+  and cutoff. Proof is controlled-fixture engineering only; real capture is not authorized.
+  See `docs/status_entries/WP-EDGEPATH-U02-PASSIVE-MARKET-DATA-OBSERVATION-01.md`.
+
 - `WP-EDGEPATH-U01-ICM-ADVISORY-INTAKE-01` adds a manual, offline, noncanonical batch
   replay of A1 advisories and the shared EdgePath ICM, skill and XL workflow. Proof is
   controlled-fixture engineering only. It activates no science, runtime or trading path.

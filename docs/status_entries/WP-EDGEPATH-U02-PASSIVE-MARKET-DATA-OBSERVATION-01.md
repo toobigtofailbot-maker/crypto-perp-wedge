@@ -1,6 +1,6 @@
 # WP-EDGEPATH-U02-PASSIVE-MARKET-DATA-OBSERVATION-01
 
-Tier: T2 conservative. Base: `6a4dc95b68e3e299f7eb4b08773e0c059f29746c`. PR: PENDING_URL
+Tier: T2 conservative. Base: `6a4dc95b68e3e299f7eb4b08773e0c059f29746c`. PR: https://github.com/toobigtofailbot-maker/crypto-perp-wedge/pull/780
 
 ## Capability
 

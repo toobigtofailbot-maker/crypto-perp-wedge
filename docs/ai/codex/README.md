@@ -93,6 +93,8 @@ P1 — Search terms if paths changed:
 
 See `docs/ai/codex/COMPACT_WP_TEMPLATE.md` for the full Context Budget requirements.
 
+EdgePath packages also follow `docs/ai/codex/EDGEPATH_ICM_SKILL_WORKFLOW.md` for context layers, ordered skills, receipts and coherent XL scope.
+
 ## Boundaries
 
 - Protected runtime and live-trading-adjacent paths stay protected unless a package explicitly opens them.

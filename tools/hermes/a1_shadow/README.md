@@ -133,6 +133,46 @@ For real source data the reader also requires the packet hash printed by the hos
 invocation, supplied independently of the artifact. Hashes establish identity;
 they do not create model authorship or provider approval.
 
+### Batch replay
+
+`tools/research_advisory/a1_batch_review.py` replays 1 to 64 explicitly listed cells, with any mix of admitted symbols
+and cutoffs, through the same snapshot check, raw recheck and reader. It captures nothing and uses no network.
+
+```powershell
+python -m tools.research_advisory.a1_batch_review --manifest C:\A1\review.json --output C:\A1\observations.json
+python -m tools.research_advisory.a1_batch_review --manifest C:\A1\review.json --verify C:\A1\observations.json --output C:\A1\receipt.json
+```
+
+The manifest's folder is the only input root. Every field is required and unknown fields refuse:
+
+```json
+{"schema":"cpw_a1_batch_intake_v1","batch_id":"review-1","mode":"ARCHIVED_ADVISORY_REPLAY",
+ "anchor_provenance":"HOST_PRINTED_LOG","evaluation_clock":"CELL_AS_OF",
+ "admitted_symbols":["BTCUSDT"],"prior_snapshot_sha256":[],
+ "cells":[{"symbol":"BTCUSDT","as_of":"2026-11-15T00:00:00Z","timeframe":"1h","venue":"BINANCE_USDM",
+  "contract_type":"PERPETUAL","contract_epoch":1569398400000,"producer_repo_sha":"<40 hex, packet producer>",
+  "packet_sha256":"<64 hex, host-printed>","snapshot_dir":"snapshots/BTCUSDT-0","packet_dir":"one-run/BTCUSDT-0"}]}
+```
+
+- Take `packet_sha256` from the host log, never from the packet. The reader records its stated origin
+  (`HOST_PRINTED_LOG`, `OPERATOR_SUPPLIED` or `CONTROLLED_FIXTURE`) and cannot prove custody.
+- `SYNTHETIC_FIXTURE_REPLAY` takes only labeled synthetic artifacts, with `anchor_provenance` and `packet_sha256` null.
+- `evaluation_clock` is `CELL_AS_OF` or one UTC time. The native reader alone decides expiry.
+- List every cell found beside the listed ones. An unlisted sibling, or any unlisted link, refuses the batch.
+- Manifest, `--verify` and `--output` paths must be plain local paths outside any repository. Network, device, mapped or
+  substituted drive, `..` and dot-folder paths are refused before any file is touched. Links are never followed: a linked
+  cell is one refused row. Inputs must be ordinary files on this computer, without extra hard links; online-only cloud
+  files are refused.
+- On Linux a mounted network share looks like a local folder and is not detected. Do not use one.
+- Keep inputs in a folder that nothing else writes to. Another local process could still swap a path between the check
+  and the read.
+- Each cell ends as `VERIFIED_REVIEW_QUEUE_ONLY`, `VERIFIED_HOLD`, `REFUSED` or `MISSING`. Token counts are cumulative
+  over the producer run; do not add them up.
+- Exit code 0 means every cell was verified, 3 means the file was written with refused or missing cells, 2 means
+  nothing was written.
+- `--verify` recomputes from the originals and needs the same reader commit. After the checkout moves, run the
+  intake again. Python callers use `load_verified(manifest, observations)`, which returns recomputed rows.
+
 ```powershell
 $env:A1_NATIVE_PYTHON='C:\A1\worker\Scripts\python.exe'
 $env:A1_UPSTREAM_SOURCE='C:\A1\TradingAgents'

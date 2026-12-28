@@ -21,6 +21,11 @@ Startup read order:
 
 ## Current Phase / Repo State
 
+- `WP-EDGEPATH-U01-ICM-ADVISORY-INTAKE-01` adds a manual, offline, noncanonical batch
+  replay of A1 advisories and the shared EdgePath ICM, skill and XL workflow. Proof is
+  controlled-fixture engineering only. It activates no science, runtime or trading path.
+  See `docs/status_entries/WP-EDGEPATH-U01-ICM-ADVISORY-INTAKE-01.md`.
+
 - WP-EXTREME-HERMES-01 / PR #733 is merged at
   `200276fd4407e4a13a912a6b475ab9ab38a1de70`. F1/F2 capability proof is
   complete. Revision 2 completed Cases A-K and fresh full-release

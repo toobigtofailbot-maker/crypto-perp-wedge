@@ -12,6 +12,7 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 import sys
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -479,9 +480,9 @@ def _require_list(value: Any, field_name: str) -> list[Any]:
     return value
 
 
-def _require_symbol(raw: dict[str, Any]) -> str:
+def _require_symbol(raw: dict[str, Any], expected: str = DEFAULT_SYMBOL) -> str:
     symbol = str(raw.get("symbol", "")).strip()
-    if symbol != DEFAULT_SYMBOL:
+    if symbol != expected:
         raise PerpPublicDataError(f"unexpected symbol {symbol!r}")
     return symbol
 
@@ -494,7 +495,7 @@ def _base_record(endpoint_key: str, *, symbol: str = DEFAULT_SYMBOL) -> dict[str
         "symbol": symbol,
         "source_name": definition.source_name,
         "endpoint_or_method": definition.endpoint_or_method,
-        "lineage_key": definition.lineage_key,
+        "lineage_key": definition.lineage_key.replace(DEFAULT_SYMBOL.lower(), symbol.lower()),
         "sample_only": True,
         "canonical_data_authority": False,
         "runtime_authority": False,
@@ -507,11 +508,13 @@ def _with_event_time(record: dict[str, Any], timestamp_ms: int) -> dict[str, Any
     return record
 
 
-def _normalize_funding_history(payload: Any, endpoint_key: str) -> list[dict[str, Any]]:
+def _normalize_funding_history(
+    payload: Any, endpoint_key: str, *, symbol: str = DEFAULT_SYMBOL
+) -> list[dict[str, Any]]:
     records = []
     for index, item in enumerate(_require_list(payload, endpoint_key)):
         raw = _require_mapping(item, f"{endpoint_key}[{index}]")
-        symbol = _require_symbol(raw)
+        _require_symbol(raw, symbol)
         timestamp_ms = _integer_ms(raw.get("fundingTime"), "fundingTime")
         record = _with_event_time(_base_record(endpoint_key, symbol=symbol), timestamp_ms)
         record.update(
@@ -526,7 +529,9 @@ def _normalize_funding_history(payload: Any, endpoint_key: str) -> list[dict[str
     return records
 
 
-def _normalize_kline_array(payload: Any, endpoint_key: str) -> list[dict[str, Any]]:
+def _normalize_kline_array(
+    payload: Any, endpoint_key: str, *, symbol: str = DEFAULT_SYMBOL
+) -> list[dict[str, Any]]:
     rows = _require_list(payload, endpoint_key)
     records = []
     data_type = endpoint_key.replace("_preserved", "")
@@ -536,7 +541,7 @@ def _normalize_kline_array(payload: Any, endpoint_key: str) -> list[dict[str, An
             raise PerpPublicDataError(f"{endpoint_key}[{index}] must contain at least 7 kline fields")
         open_time_ms = _integer_ms(values[0], "open_time")
         close_time_ms = _integer_ms(values[6], "close_time")
-        record = _with_event_time(_base_record(endpoint_key), open_time_ms)
+        record = _with_event_time(_base_record(endpoint_key, symbol=symbol), open_time_ms)
         record.update(
             {
                 "data_type": data_type,
@@ -555,9 +560,11 @@ def _normalize_kline_array(payload: Any, endpoint_key: str) -> list[dict[str, An
     return records
 
 
-def _normalize_mark_price_snapshot(payload: Any, endpoint_key: str) -> list[dict[str, Any]]:
+def _normalize_mark_price_snapshot(
+    payload: Any, endpoint_key: str, *, symbol: str = DEFAULT_SYMBOL
+) -> list[dict[str, Any]]:
     raw = _require_mapping(payload, endpoint_key)
-    symbol = _require_symbol(raw)
+    _require_symbol(raw, symbol)
     timestamp_ms = _integer_ms(raw.get("time"), "time")
     next_funding_ms = _integer_ms(raw.get("nextFundingTime"), "nextFundingTime")
     record = _with_event_time(_base_record(endpoint_key, symbol=symbol), timestamp_ms)
@@ -742,33 +749,35 @@ def _normalize_archive_csv(payload: str, endpoint_key: str, *, data_type: str) -
     return records
 
 
-def _normalize_exchange_info(payload: Any, endpoint_key: str) -> list[dict[str, Any]]:
+def _normalize_exchange_info(
+    payload: Any, endpoint_key: str, *, symbol: str = DEFAULT_SYMBOL
+) -> list[dict[str, Any]]:
     raw = _require_mapping(payload, endpoint_key)
     symbols = _require_list(raw.get("symbols"), "symbols")
-    btcusdt = None
+    market = None
     for item in symbols:
         candidate = _require_mapping(item, "symbols[]")
-        if candidate.get("symbol") == DEFAULT_SYMBOL:
-            btcusdt = candidate
+        if candidate.get("symbol") == symbol:
+            market = candidate
             break
-    if btcusdt is None:
-        raise PerpPublicDataError("exchangeInfo sample must include BTCUSDT")
+    if market is None:
+        raise PerpPublicDataError(f"exchangeInfo sample must include {symbol}")
     timestamp_ms = _integer_ms(raw.get("serverTime"), "serverTime")
-    record = _with_event_time(_base_record(endpoint_key), timestamp_ms)
+    record = _with_event_time(_base_record(endpoint_key, symbol=symbol), timestamp_ms)
     record.update(
         {
             "data_type": "exchange_metadata",
-            "pair": btcusdt.get("pair"),
-            "contract_type": btcusdt.get("contractType"),
-            "status": btcusdt.get("status"),
-            "base_asset": btcusdt.get("baseAsset"),
-            "quote_asset": btcusdt.get("quoteAsset"),
-            "margin_asset": btcusdt.get("marginAsset"),
-            "price_precision": btcusdt.get("pricePrecision"),
-            "quantity_precision": btcusdt.get("quantityPrecision"),
-            "filters": btcusdt.get("filters", []),
-            "order_types": btcusdt.get("orderTypes", []),
-            "raw": btcusdt,
+            "pair": market.get("pair"),
+            "contract_type": market.get("contractType"),
+            "status": market.get("status"),
+            "base_asset": market.get("baseAsset"),
+            "quote_asset": market.get("quoteAsset"),
+            "margin_asset": market.get("marginAsset"),
+            "price_precision": market.get("pricePrecision"),
+            "quantity_precision": market.get("quantityPrecision"),
+            "filters": market.get("filters", []),
+            "order_types": market.get("orderTypes", []),
+            "raw": market,
         }
     )
     return [record]
@@ -802,6 +811,16 @@ NORMALIZERS = {
     ),
     "exchange_metadata": _normalize_exchange_info,
 }
+
+
+INSTRUMENT_ENDPOINTS = frozenset({
+    "funding_history_preserved",
+    "mark_price_klines_preserved",
+    "index_price_klines_preserved",
+    "premium_index_klines_preserved",
+    "mark_price_snapshot",
+    "exchange_metadata",
+})
 
 
 def _sha256_text(text: str) -> str:
@@ -848,7 +867,22 @@ def _load_sample(sample_dir: Path, endpoint_key: str) -> Any:
 def normalize_sample(endpoint_key: str, payload: Any) -> list[dict[str, Any]]:
     if endpoint_key not in NORMALIZERS:
         raise PerpPublicDataError(f"no normalizer registered for {endpoint_key}")
-    records = NORMALIZERS[endpoint_key](payload, endpoint_key)
+    return _checked_records(endpoint_key, NORMALIZERS[endpoint_key](payload, endpoint_key))
+
+
+def normalize_for_instrument(endpoint_key: str, payload: Any, *, symbol: str) -> list[dict[str, Any]]:
+    """Normalize a response for the instrument named by its request.
+
+    Kline arrays carry no symbol, so the caller must bind one from the actual request.
+    """
+    if endpoint_key not in INSTRUMENT_ENDPOINTS:
+        raise PerpPublicDataError(f"no instrument-bound normalizer for {endpoint_key}")
+    if not isinstance(symbol, str) or not re.fullmatch(r"[A-Z0-9]{1,20}USDT", symbol):
+        raise PerpPublicDataError("an explicit USDT-M symbol is required")
+    return _checked_records(endpoint_key, NORMALIZERS[endpoint_key](payload, endpoint_key, symbol=symbol))
+
+
+def _checked_records(endpoint_key: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not records:
         raise PerpPublicDataError(f"{endpoint_key} produced no normalized records")
     for index, record in enumerate(records):

@@ -1,5 +1,6 @@
 """Only verified U03 fixture results may select a native TEST_ONLY subdomain."""
 from hashlib import sha256
+from collections import Counter
 import json
 
 from tools.hermes.a1_shadow.contracts import require, digest, encoded
@@ -102,19 +103,24 @@ def feedback_for(verified, candidate, contract, handoff, reader, result):
         count = verify_m1_fixture_population(reader, contract, result["prepared"], observation)
         require(count == 2 and observation["real_scientific_trials"] == 0, "DENOMINATOR")
         feedback.update(source=observation["execution"]["source"],
+                        request=digest(reader.verify_commit(observation["custody_receipt"]).model_dump(mode="json")),
+                        envelope=contract.envelope_content_sha256, repo_sha=contract.repo_sha,
                         proposals=[dict(id=p.proposal_id, status=p.status, params=p.params,
                                         fingerprint=p.params_fingerprint) for p in handoff.proposal_records],
                         mapping=observation["execution"]["mapping_sha256"],
                         population=observation["population_sha256"],
                         custody=digest(observation["custody_receipt"]), count=count,
-                        variants=[dict(id=r["variant_id"], status=r["outcome_category"], metrics=r["metrics"])
+                        variants=[dict(id=r["variant_id"], status=r["outcome_category"], metrics=r["metrics"],
+                                       assignment=r["assignment_hash"], coverage=r["data_coverage"])
                                   for r in observation["population"]["variant_result_rows"]])
     feedback["content_sha256"] = digest(feedback)
     return feedback
 
 
-def aggregate(verified, feedback):
-    """Combine already verified returns. A missing cell remains explicitly blocked."""
+def aggregate(*, request, inputs, runtime, output, proofs, expected=None):
+    """Rebuild from sealed inputs and native custody. A feedback digest alone is insufficient."""
+    verified = load_verified(request, inputs, runtime, output)
+    feedback = [_verify_feedback(verified, request, **proof) for proof in proofs]
     selected = {t["id"] for t in verified.report["trials"] if t["state"] == "SELECTED"}
     by_id = {}
     for item in feedback:
@@ -125,23 +131,32 @@ def aggregate(verified, feedback):
                 and item["real_scientific_trials"] == 0, "FEEDBACK_SET")
         by_id[identity] = item
     variants = [v for item in feedback for v in item.get("variants", [])]
+    outcomes = Counter(v["status"] for v in variants)
     counts = dict(requested=len(verified.report["rows"]), candidates=len(verified.report["trials"]),
                   accepted=sum(x["runner_calls"] == 1 for x in feedback),
                   blocked=len(selected) - sum(x["runner_calls"] == 1 for x in feedback),
-                  completed=sum(x["disposition"] == "research_insufficient_evidence" for x in feedback),
-                  invalid=sum(v["status"] == "invalid" for v in variants),
-                  failed=sum(v["status"] == "failed" for v in variants),
+                  completed=sum(x["disposition"] == "research_insufficient_evidence" and
+                                all(v["status"] == "successful" for v in x["variants"]) for x in feedback),
+                  invalid=outcomes["invalid"],
+                  failed=sum(outcomes[k] for k in ("failed", "errored", "aborted")),
                   skipped=len(selected - by_id.keys()), variants=len(variants))
     result = dict(schema="cpw_u03_native_batch_v1", review=verified.report["content_sha256"],
                   counts=counts, missing=sorted(selected - by_id.keys()), results=[by_id[k] for k in sorted(by_id)],
-                  qualification="UNKNOWN", real_scientific_trials=0)
+                  outcomes=dict(outcomes), qualification="UNKNOWN", real_scientific_trials=0)
     result["content_sha256"] = digest(result)
+    if expected is not None:
+        require(encoded(result) == encoded(expected), "BATCH_MISMATCH")
     return result
 
 
 def verify_feedback(*, request, inputs, runtime, output, handoff, reader, result, expected):
     """Read-only replay against durable native custody, without a new lease or dispatch."""
     verified = load_verified(request, inputs, runtime, output)
+    return _verify_feedback(verified, request, handoff=handoff, reader=reader, result=result, expected=expected)
+
+
+def _verify_feedback(verified, request, *, handoff, reader, result, expected):
+    require(type(reader) is gate.HistoricalSourceGate, "FIXTURE_READER")
     handoff = validate_handoff(handoff)
     require(result["runner_calls"] == 1, "NO_NATIVE_POPULATION")
     native = reader.verify_commit(result["fixture_observation"]["custody_receipt"])
@@ -149,7 +164,11 @@ def verify_feedback(*, request, inputs, runtime, output, handoff, reader, result
     require(result["real_scientific_trials"] == 0 and result["noncanonical"] is True
             and result["disposition"] == ("research_failed" if result["fixture_observation"]["aborted"]
                                           else "research_insufficient_evidence"), "DISPOSITION")
-    replay_handoff(handoff, store=reader.store, repo_root=reader.root)
+    # Consumption advances the lineage. The durable observation binds execution,
+    # which binds the prepared mapping and its original pre-dispatch handoff.
+    require(result["prepared"]["handoff_sha256"] == handoff.content_sha256 and
+            reader.store.load_contract(handoff.search_id).contract_hash == contract.contract_hash,
+            "CONSUMED_HANDOFF")
     actual = feedback_for(verified, candidate, contract, handoff, reader, result)
     require(encoded(actual) == encoded(expected), "FEEDBACK_MISMATCH")
     return actual

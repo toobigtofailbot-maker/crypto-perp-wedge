@@ -16,6 +16,8 @@ def sha(data):
 
 
 def tree(folder):
+    if folder.lstat().st_file_attributes & 0x400:
+        raise ValueError("linked code root")
     files = {}
     pending = [folder]
     while pending:
@@ -32,10 +34,16 @@ def tree(folder):
 
 
 def runtime():
+    # -B alone still reads installed caches. Direct every import to an absent prefix.
+    if not sys.pycache_prefix or os.path.lexists(sys.pycache_prefix):
+        raise ValueError("worker bytecode cache")
     lock = json.loads(LOCK.read_bytes())
     if (sys.platform, sys.version.split()[0]) != (lock["platform"], lock["python"]):
         raise ValueError("worker interpreter")
     site = ROOT / "worker/Lib/site-packages"
+    for folder in (ROOT / "worker", site.parent):
+        if folder.lstat().st_file_attributes & 0x400:
+            raise ValueError("linked worker directory")
     if sha(json.dumps(tree(site), sort_keys=True).encode()) != lock["site_sha256"]:
         raise ValueError("distribution mismatch")
     for folder in ("rsrc", "qsrc"):

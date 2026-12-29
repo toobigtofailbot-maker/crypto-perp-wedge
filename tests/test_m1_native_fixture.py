@@ -173,6 +173,11 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
         domains[-1].update(low=100, high=100)
     env = envelope.model_dump(mode="json")
     env["repo_sha"] = head
+    suffix = f"-{symbol}-{clock}" if fixture_center is not None else ""
+    if suffix:
+        env["envelope_id"] += suffix
+        env["contamination_domain_id"] += suffix
+        env["search_policy"]["split_protocols"][0]["final_holdout_ref"] += suffix
     env["surface"].update(instruments=[symbol], timeframes=[clock], strategy_spec_ids=[spec_id],
                           data_source_classes=[source_class])
     policy = env["search_policy"]
@@ -199,7 +204,7 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
     intent = intent_model.model_validate_json(json.dumps(intent_raw))
     intent = intent.model_copy(update={"content_sha256": semantic_content_sha256(intent)})
     payload = request.model_dump(mode="json")
-    prefix = "FIXTURE-HISTORICAL" if historical else "TEST-ONLY"
+    prefix = "FIXTURE-HISTORICAL" if historical else "TEST-ONLY" + suffix
     if fixture_center is not None:
         payload.update(max_proposals=2, max_scientific_trials=2, recovery_limit=0, seed=17)
     payload.update(campaign_id=f"{prefix}-CAMPAIGN", search_id=f"{prefix}-SEARCH",
@@ -243,22 +248,23 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
         return repo, store, reader, contract, handoff, historical_request, envelope, controller, None
     custody_request = gate.M1Request.model_validate_json(json.dumps(raw))
     key = Ed25519PrivateKey.generate()
-    custodian = Custodian(record_id="TEST-ONLY-CUSTODIAN", approved_by="Karl", approval_reference="TEST-ONLY",
+    valid_until = now + (3_600_000 if suffix else 600_000)
+    custodian = Custodian(record_id="TEST-ONLY-CUSTODIAN" + suffix, approved_by="Karl", approval_reference="TEST-ONLY",
                           public_key_hex=key.public_key().public_bytes_raw().hex(),
-                          valid_from_ms=now - 60_000, valid_until_ms=now + 600_000)
+                          valid_from_ms=now - 60_000, valid_until_ms=valid_until)
     controller.control("custodian", custodian)
     designation = gate.M1Designation(
-        record_id="TEST-ONLY-DESIGNATION", approved_by="Karl", approval_reference="TEST-ONLY",
-        custodian_id=custodian.record_id, valid_from_ms=now - 60_000, valid_until_ms=now + 600_000,
+        record_id="TEST-ONLY-DESIGNATION" + suffix, approved_by="Karl", approval_reference="TEST-ONLY",
+        custodian_id=custodian.record_id, valid_from_ms=now - 60_000, valid_until_ms=valid_until,
         request=custody_request, protected_mapping_complete=True,
         protected_intervals=(gate.Interval(start_ms=protected_start, end_ms=protected_start + 86_400_000),),
     )
     gate.HistoricalSourceGate(owner_store, repo).designate(designation)
     attestation = gate.HistoricalAttestation(
-        attestation_id="TEST-ONLY-ATTESTATION", custodian_id=custodian.record_id, designation_id=designation.record_id,
+        attestation_id="TEST-ONLY-ATTESTATION" + suffix, custodian_id=custodian.record_id, designation_id=designation.record_id,
         designation_sha256=content_hash(designation.model_dump(mode="json")),
         request_sha256=content_hash(custody_request.model_dump(mode="json")),
-        valid_from_ms=now - 60_000, valid_until_ms=now + 600_000, signature_hex="0" * 128,
+        valid_from_ms=now - 60_000, valid_until_ms=valid_until, signature_hex="0" * 128,
     )
     # Disposable fixture key only. The separate domain cannot sign a historical grant.
     attestation = attestation.model_copy(update={"signature_hex": key.sign(

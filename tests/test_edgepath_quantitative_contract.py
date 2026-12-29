@@ -97,6 +97,26 @@ def test_replay(tmp_path):
         assert len(decoded.ohlcv) == len(data[0])
         assert len(decoded.funding) == len(data[1])
     assert next(x for x in ledger if x["key"][0]=="SOLUSDT")["reason"] == "NO_EXACT_NATIVE_COVERAGE"
+    from copy import deepcopy
+    batches = [c.read(x.batch) for x in inputs]
+    repeated = deepcopy(batches[0]["cells"][0])
+    repeated["contract_epoch"] += 1
+    batches[0]["cells"].append(repeated)
+    with pytest.raises(Rejected, match="OVERLAPPING_GRID"):
+        c.validate_request(c.request_for(batches, START, END), batches)
+    row, label = batches[0]["cells"][0], batches[0]["labels"][0]
+    for field, value, reason in (("timeframe", "4h", "UNSUPPORTED_NATIVE_CLOCK"),
+                                 ("native_m1_schedule", "UNSUPPORTED", "FEATURE_OR_SETTLEMENT_UNAVAILABLE")):
+        assert review.observation(dict(row, **{field: value}), label, sources, START, "train")["reason"] == reason
+    future = deepcopy(row)
+    future["features"]["bar_return"]["received_ms"] = row["as_of_ms"] + 1
+    with pytest.raises(Rejected, match="FUTURE_FEATURE"):
+        review.observation(future, label, sources, START, "train")
+    future = deepcopy(label)
+    future["outcome"]["received_ms"] = label["as_of_ms"] + 1
+    with pytest.raises(Rejected, match="LABEL_MISMATCH"):
+        review.observation(row, future, sources, START, "train")
+    assert "target" not in review.observation(row, future, sources, START, "infer")
     request["grid"][0][1] += 1
     with pytest.raises(Rejected, match="REQUEST_BINDING"):
         c.validate_request(request, [c.read(x.batch) for x in inputs])

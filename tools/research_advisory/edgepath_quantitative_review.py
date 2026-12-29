@@ -133,15 +133,21 @@ def assemble(request, inputs):
         require(listing["content_sha256"] == rows[0]["listing"] and any(
             e["symbol"] == symbol and e["contract_epoch"] == epoch and e["state"] == obs.ELIGIBLE
             for e in listing["entries"]), "LISTING_BINDING")
-        identities = {x["contract"]["contract_identity"] for x in rows}
-        require(len(identities) == 1 and all(x["contract"]["first_seen_ms"] <= times[0] for x in rows),
+        coverage = next(item for batch in batches for item in batch["native_m1_coverage"]
+                        if item["symbol"] == symbol and item["state"] == "COVERED")
+        latest = obs.eligibility(inputs[0].capture, batches[0]["capture"]["content_sha256"], coverage["as_of_ms"])
+        entry = next(e for e in latest["entries"] if e["symbol"] == symbol)
+        require(entry["state"] == obs.ELIGIBLE and entry["contract_epoch"] == epoch and
+                all(x["contract"]["first_seen_ms"] <= times[0] and
+                    x["contract"]["since_frame"] == entry["since_frame"] and
+                    x["contract"]["contract_identity"] == entry["contract_identity"] for x in rows),
                 "CONTRACT_CHANGED")
         for i, x in enumerate(rows):
             if x["fold"] in ("purge", "embargo"):
                 continue
             if x["fold"] in ("train", "valid"):
                 require(x["mature"] < times[36 if i < 32 else 56], "LABEL_LEAKAGE")
-            feature = dict(market=digest([symbol, epoch, next(iter(identities))]), time=times[i],
+            feature = dict(market=digest([symbol, epoch, entry["contract_identity"]]), time=times[i],
                            fold=x["fold"], features=x["values"])
             feature["id"] = digest(feature)
             if x["fold"] == "train":
@@ -222,7 +228,10 @@ def run_worker(packet, runtime):
                SETUPTOOLS_SCM_PRETEND_VERSION="0.9.7")
     try:
         require(kernel.SetInformationJobObject(wt.HANDLE(job), 9, limits, len(limits)), "JOB_LIMITS")
-        with subprocess.Popen([str(exe), "-I", "-S", "-B", str(script)], cwd=root, env=env,
+        cache = root / "unused-bytecode"
+        require(not os.path.lexists(cache), "WORKER_CACHE")
+        with subprocess.Popen([str(exe), "-I", "-S", "-B", "-X", f"pycache_prefix={cache}", str(script)],
+                              cwd=root, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
             try:
                 require(kernel.AssignProcessToJobObject(wt.HANDLE(job), wt.HANDLE(int(child._handle))),
@@ -257,7 +266,8 @@ def review(request, inputs, runtime):
             candidate = dict(key=list(key), graph=features, parent="STRAT-SPEC-0003", lookback=2,
                              hypothesis="lagged return" if not n else "lagged return with realized funding",
                              falsifier="validation loss fails to improve", policy=c.POLICY,
-                             source=digest(request), lineage=digest(rows), worker=outcome.get("packet"))
+                             source=digest(request), lineage=digest(rows), packet=outcome.get("packet"),
+                             worker=digest(outcome) if outcome else None)
             reason = rows[0].get("blocked") or outcome.get("failure")
             if not reason and len(sources[key[0], clock][0]) < c.POLICY["mapping"]["minimum_bars"]:
                 reason = "INSUFFICIENT_NATIVE_WARMUP"
@@ -265,7 +275,9 @@ def review(request, inputs, runtime):
                 decision = outcome["decision"]
                 reason = ("REDUNDANT" if n and decision["redundant"] else
                           "SELECTED" if n == decision["selected"] else "NOT_SELECTED")
+            folds = {fold: sum(r["fold"] == fold for r in rows) for fold in ("train", "valid", "infer")}
             trials.append(dict(id=digest(candidate), candidate=candidate, state=reason, center=(50,100)[n],
+                               folds=folds, attempted=bool(outcome and not rows[0].get("blocked")),
                                native_state="PENDING_FIXTURE" if reason == "SELECTED" else "BLOCKED"))
     report = dict(schema="cpw_u03_quantitative_review_v1", request=digest(request), rows=ledger,
                   outcomes=outcomes, trials=trials, counts=dict(cells=len(ledger), candidates=len(trials),

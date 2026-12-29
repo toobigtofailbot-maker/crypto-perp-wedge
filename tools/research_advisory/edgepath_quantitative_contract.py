@@ -51,6 +51,8 @@ def request_for(batches, start, end):
     """Freeze the explicit grid and original anchors before evaluating anything."""
     code = {name: sha256(Path(__file__).with_name("edgepath_quantitative_" + name + ".py").read_bytes()).hexdigest()
             for name in ("contract", "review", "worker", "native")}
+    consumer = Path(__file__).parents[1] / "prefect_integration/edgepath_quantitative_consumer.py"
+    code["consumer"] = sha256(consumer.read_bytes()).hexdigest()
     return dict(schema="cpw_u03_quantitative_request_v1", repo_sha=batches[0]["validator"]["repo_sha"], code=code,
                 lock=sha256(LOCK.read_bytes()).hexdigest(), policy=POLICY, start_ms=start, end_ms=end,
                 inputs=[anchor(b) for b in batches], grid=sorted(key(c) for b in batches for c in b["cells"]),
@@ -64,7 +66,8 @@ def validate_request(request, batches):
             and end - start <= 6 * 86_400_000, "WINDOW")
     require(1 <= len(batches) <= 32, "BATCH_COUNT")
     require(encoded(request) == encoded(request_for(batches, start, end)), "REQUEST_BINDING")
-    require(len({tuple(c) for c in request["grid"]}) == len(request["grid"]), "OVERLAPPING_GRID")
+    require(len({(s, clock, cutoff) for s, _, clock, cutoff in request["grid"]}) ==
+            len(request["grid"]), "OVERLAPPING_GRID")
     require(all(b["validator"]["repo_sha"] == request["repo_sha"] == b["capture_producer"]["repo_sha"] and
                 b["capture"]["mode"] == "CONTROLLED_FIXTURE" and
                 b["capture"]["content_sha256"] == batches[0]["capture"]["content_sha256"]

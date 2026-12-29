@@ -11,7 +11,11 @@ from tools.research_advisory import edgepath_quantitative_contract as c
 from tools.research_factory.evidence import verify_m1_fixture_population
 import test_m1_native_fixture as fixture
 
-authority_db = fixture.authority_db
+@pytest.fixture(scope="module")
+def authority_db(tmp_path_factory):
+    # Keep all four audit records available to the final read-only batch replay.
+    with pytest.MonkeyPatch.context() as patch:
+        yield from fixture.authority_db.__wrapped__(tmp_path_factory.mktemp("u03-db"), patch)
 
 
 @pytest.fixture(scope="module")
@@ -78,6 +82,14 @@ def test_native(authority_db, tmp_path, monkeypatch, symbol, clock, panel):
                     native.binding(verified, request, handoff, other)
             with pytest.raises(ValueError, match="handoff content hash mismatch"):
                 native.check(verified, request, handoff.model_copy(update={"search_id":"OTHER"}), custody, repo)
+            alternate = deepcopy(verified)
+            for trial in alternate.report["trials"]:
+                if trial["candidate"]["key"][0::2] == [symbol, clock]:
+                    trial["state"] = "SELECTED" if trial["center"] != center else "NOT_SELECTED"
+            with pytest.raises(Rejected, match="DOMAIN"):
+                native.binding(alternate, request, handoff, grant)
+            with pytest.raises(Rejected, match="CELL"):
+                native.binding(verified, request, handoff, grant.model_copy(update={"instrument":"ETHUSDT"}))
             with monkeypatch.context() as patch:
                 patch.setattr(native, "manual_research_loop", None)
                 with pytest.raises(TypeError):
@@ -85,6 +97,8 @@ def test_native(authority_db, tmp_path, monkeypatch, symbol, clock, panel):
             assert custody.receipt is None
         assert custody.receipt is None
         feedback, result, flow_id = run_fixture(human_invocation=True, **args)
+        assert all(result[k] is False for k in ("candidate_authority", "canonical_authority",
+                                                 "runtime_authority", "capital_authority"))
         print("PREFECT_RUN", flow_id)
         assert feedback["candidate"] == candidate and feedback["runner_calls"] == 1
         assert feedback["real_scientific_trials"] == 0 and feedback["count"] == 2
@@ -92,21 +106,35 @@ def test_native(authority_db, tmp_path, monkeypatch, symbol, clock, panel):
         assert native.verify_feedback(request=request, inputs=inputs, runtime=runtime, output=output,
                                       handoff=handoff, reader=reader, result=result, expected=feedback) == feedback
         print("U03", encoded(feedback).decode())
-        results.append(feedback)
+        proof = dict(handoff=handoff, reader=reader, result=result, expected=feedback)
+        results.append(proof)
+        from tools.hermes.a1_shadow.contracts import digest
+        forged = deepcopy(feedback)
+        forged["variants"][0]["metrics"]["fees"] = -1
+        forged["content_sha256"] = digest({k:v for k,v in forged.items() if k != "content_sha256"})
+        with pytest.raises(Rejected, match="FEEDBACK_MISMATCH"):
+            native._verify_feedback(verified, request, **dict(proof, expected=forged))
+        (output.parent / f"{symbol}-{clock}-handoff.json").write_bytes(encoded(handoff.model_dump(mode="json")))
+        (output.parent / f"{symbol}-{clock}-population.json").write_bytes(
+            encoded(result["fixture_observation"]["population"]))
+        (output.parent / f"{symbol}-{clock}-mapping.json").write_bytes(encoded(result["prepared"]))
         if len(results) == 4:
-            batch = native.aggregate(verified, results)
+            batch = native.aggregate(request=request, inputs=inputs, runtime=runtime, output=output, proofs=results)
+            assert len({item["custody"] for item in batch["results"]}) == 4
             assert batch["counts"] == dict(requested=260, candidates=16, accepted=4, blocked=0,
                                            completed=4, invalid=0, failed=0, skipped=0, variants=8)
             (output.parent / "native-batch.json").write_bytes(encoded(batch))
-            with pytest.raises(Rejected, match="FEEDBACK_SET"):
-                native.aggregate(verified, results + results[:1])
+            assert batch["outcomes"] == {"successful": 8}
+            assert any(v["metrics"]["fees"] > 0 and v["metrics"]["slippage"] > 0
+                       for item in batch["results"] for v in item["variants"])
         for field in ("population_sha256", "custody_receipt"):
             changed = deepcopy(result["fixture_observation"])
             changed[field] = "sha256:" + "0"*64 if field == "population_sha256" else {}
             with pytest.raises((EvidenceBlocked, Refused, KeyError)):
                 verify_m1_fixture_population(reader, contract, result["prepared"], changed)
         assert all(v["status"] == "successful" for v in feedback["variants"])
-        assert any(v["metrics"]["fees"] > 0 and v["metrics"]["slippage"] > 0 for v in feedback["variants"])
+        assert len({v["assignment"] for v in feedback["variants"]}) == 2
+        assert {v["assignment"] for v in feedback["variants"]} == {p["fingerprint"] for p in feedback["proposals"]}
         with pytest.raises(Rejected, match="FIXTURE_LEASE"):
             native.consume(**args, human_invocation=True)
         with pytest.raises(Rejected, match="FIXTURE_LEASE"):

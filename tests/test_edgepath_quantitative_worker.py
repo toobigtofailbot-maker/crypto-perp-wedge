@@ -68,6 +68,20 @@ def test_real_worker():
                      candidate=dict(key=["BTCUSDT",1,"15m"],graph=c.POLICY["features"][:selected+1]))
         return choice(review.Review(dict(trials=[trial]),{}),"BTCUSDT","15m")[1]
     assert center(decision["selected"]) == 100 and center(0) == 50
+    unsupported = dict(state="SELECTED", id=digest(2),
+                       candidate=dict(key=["BTCUSDT", 1, "15m"], graph=["unapproved"]))
+    with pytest.raises(Rejected, match="UNSUPPORTED_NATIVE_STRUCTURE"):
+        choice(review.Review(dict(trials=[unsupported]), {}), "BTCUSDT", "15m")
+    changed = copy.deepcopy(p)
+    row = changed["rows"][-1]
+    row["features"][0] += .01
+    row["id"] = digest({k:v for k,v in row.items() if k != "id"})
+    later = review.run_worker(changed, runtime)
+    assert later["ic"] == result["ic"]
+    for before, after in zip(result["models"], later["models"], strict=True):
+        assert before["coefficients"] == after["coefficients"]
+        assert before["predictions"][:-1] == after["predictions"][:-1]
+        assert before["predictions"][-1] != after["predictions"][-1]
     print("U03_NUMERIC", result, decision)
     for key in ("ic","ids","models"):
         bad = copy.deepcopy(result)
@@ -88,6 +102,11 @@ def test_worker_removal(tmp_path):
 
 
 def test_worker_rejects_incomplete_and_unsafe(tmp_path):
+    import sys
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "pycache_prefix", str(tmp_path))
+        with pytest.raises(ValueError, match="bytecode cache"):
+            worker.runtime()
     sample = packet()
     sample["rows"].pop()
     with pytest.raises(Rejected, match="SAMPLE_COUNT"):

@@ -12,32 +12,38 @@ END = START + 6 * 24 * HOUR
 SYMBOLS = ("BTCUSDT", "ETHUSDT")
 
 
-def generated(root, *, late=False):
-    tape = Tape(START, END + 10_000)
+def generated(root, *, late=False, start=START, advisory=None):
+    end = start + 6 * 24 * HOUR
+    tape = Tape(start, end + 10_000)
     markets = [listed(s) for s in (*SYMBOLS, "SOLUSDT")]
     markets += [listed("XRPUSDT", status="TRADING_HALT"), listed("BTCUSDC", quoteAsset="USDC", marginAsset="USDC")]
     for day in range(7):
-        tape.listing(markets, START + day*24*HOUR + 10)
+        tape.listing(markets, start + day*24*HOUR + 10)
+    hourly = {}
     for j, symbol in enumerate(SYMBOLS):
         events = [{"symbol": symbol, "fundingTime": ts, "fundingRate": str((1+j+i%5)/10000),
-                   "markPrice": "101.50"} for i,ts in enumerate(range(START, END, H8))]
+                   "markPrice": "101.50"} for i,ts in enumerate(range(start, end, H8))]
         for event in events:
             ts = event["fundingTime"]
             tape.add("funding", [event], ts+20, symbol, interval="8h", window=(ts,ts+H8-1),
                      limit=1000, send=ts+20)
-        tape.add("funding", events, END+2000, symbol, interval="8h", window=(START,END-1),
-                 limit=1000, send=END+2000)
+        tape.add("funding", events, end+2000, symbol, interval="8h", window=(start,end-1),
+                 limit=1000, send=end+2000)
         for clock, step in c.CLOCKS.items():
-            rows = bars(step, START, END, base=100+10*j)
+            rows = bars(step, start, end, base=100+10*j)
             for i, row in enumerate(rows):
                 low = 100 + 10*j + (i*3 + i//8 + j*i) % 17
                 row[1:5] = [str(low+1), str(low+3), str(low), str(low+2)]
                 if late and i == 8:
                     continue
                 tape.klines(symbol, clock, row[0], row[0]+step, row[0]+step+1100, rows=[row])
-            tape.klines(symbol, clock, START, END, END+2000, rows=rows)
+            tape.klines(symbol, clock, start, end, end+2000, rows=rows)
+            if clock == "1h":
+                hourly[symbol] = (rows[:24], events[:4])
     tape.frames.sort(key=lambda x:x[0]["receive_ms"])
     capture = tape.seal(root/"capture")
+    a1 = advisory(root, start + 24*HOUR + 2000, hourly, markets) if advisory else None
+    anchor = c.read(a1[1])["content_sha256"] if a1 else None
     batches, inputs = [], []
     from tools.research_advisory import market_observation_review as obs
 
@@ -45,20 +51,21 @@ def generated(root, *, late=False):
         n = len(inputs)
         request, batch = root/f"req{n}.json", root/f"batch{n}.json"
         request.write_bytes(encoded(dict(schema=obs.REQUEST, request_id=f"r{n}", cells=cells,
-            capture_sha256=capture["content_sha256"], a1_observations_sha256=None, label_as_of_ms=label,
+            capture_sha256=capture["content_sha256"], a1_observations_sha256=anchor, label_as_of_ms=label,
             coverage=list(coverage))))
-        result = obs.observe(request, root/"capture")
+        result = obs.observe(request, root/"capture", a1)
         batch.write_bytes(encoded(result))
-        inputs.append(c.Inputs(request, root/"capture", batch))
+        inputs.append(c.Inputs(request, root/"capture", batch, a1))
         batches.append(result)
 
     for clock, step in c.CLOCKS.items():
         for a,b in ((0,32),(32,52),(52,64)):
-            add([cell(s, clock, START+(i+2)*step+1200) for s in SYMBOLS for i in range(a,b)],
-                START+(b+3)*step+1200)
-    add([cell(s, "1h", END+3000) for s in ("SOLUSDT","XRPUSDT","BTCUSDC","MISSINGUSDT")],
-        END+4000, [dict(symbol=s,start_ms=START,end_ms=END) for s in SYMBOLS])
-    return c.request_for(batches, START, END), inputs
+            delay = 2000 if advisory else 1200
+            add([cell(s, clock, start+(i+2)*step+delay) for s in SYMBOLS for i in range(a,b)],
+                start+(b+3)*step+delay)
+    add([cell(s, "1h", end+3000) for s in ("SOLUSDT","XRPUSDT","BTCUSDC","MISSINGUSDT")],
+        end+4000, [dict(symbol=s,start_ms=start,end_ms=end) for s in SYMBOLS])
+    return c.request_for(batches, start, end), inputs
 
 
 def test_replay(tmp_path):

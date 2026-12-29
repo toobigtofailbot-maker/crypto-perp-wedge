@@ -90,11 +90,13 @@ def run(*, root, first, manifest, second, lease, human_invocation=False):
             previous = records[-1] if records else None
             if previous:
                 cohort, source_hash = second(previous)
+                check_time(deadline)
                 previous = reader.retrieve(root / "memory1.json", previous, cohort.request["end_ms"] + 4000)
                 manifest = freeze(cohort, source_hash, previous)
                 validate(manifest, cohort, source_hash, previous)
                 require(cohort.output.parent == root / "two" and cohort.seat == first.seat, "COHORT_PATH")
                 write_json(new_output(root / "manifest2.json"), manifest)
+            check_time(deadline)
             verified = quantitative.review(cohort.request, cohort.inputs, cohort.runtime)
             check_time(deadline)
             write_json(new_output(cohort.output), verified.report)
@@ -116,9 +118,10 @@ def run(*, root, first, manifest, second, lease, human_invocation=False):
                 started = dict(round=index, cell=cell, candidate=candidate, request=proposal["content_sha256"])
                 write_json(new_output(root / f"claim{index}-{cell[0]}-{cell[1]}.json"), started)
                 attempts_started.append(started)
-                from tools.prefect_integration.edgepath_quantitative_consumer import run_fixture
                 with lease(cohort, verified, tuple(cell), center) as grant:
+                    from tools.prefect_integration.edgepath_quantitative_consumer import run_fixture
                     stage = "PREFECT"
+                    check_time(deadline)
                     feedback, result, flow_id = run_fixture(**cohort.original(), **grant, human_invocation=True)
                     proof = dict(handoff=grant["handoff"], reader=grant["custody"]._gate,
                                  result=result, expected=feedback)
@@ -128,6 +131,11 @@ def run(*, root, first, manifest, second, lease, human_invocation=False):
                 write_json(new_output(root / f"attempt{index}-{cell[0]}-{cell[1]}.json"),
                            attempt)
                 attempts.append(attempt)
+                native_dir = root / f"{cell[0]}-{cell[1]}"
+                native_dir.mkdir(exist_ok=True)
+                write_json(new_output(native_dir / "handoff.json"), proof["handoff"].model_dump(mode="json"))
+                write_json(new_output(native_dir / "population.json"), result["fixture_observation"]["population"])
+                write_json(new_output(native_dir / "mapping.json"), result["prepared"])
                 stage = "READ_BACK"
                 native.verify_feedback(**cohort.original(), **proof)
                 check_time(deadline)
@@ -149,6 +157,10 @@ def run(*, root, first, manifest, second, lease, human_invocation=False):
         check_time(deadline)
         check_space(root)
         write_json(new_output(root / "queue.json"), queue)
+        check_time(deadline)
+        write_json(new_output(first.seat / ("completed-" + records[0]["inputs"] + ".json")),
+                   dict(queue=queue["content_sha256"], manifest=digest(reader.local(root / "started.json")),
+                        not_authority=True))
         return tuple(rounds), queue
     except Exception as exc:
         write_json(new_output(root / "hold.json"), dict(state="HOLD", reason=type(exc).__name__,
@@ -175,12 +187,22 @@ def read(*, root, rounds, expected, cutoff):
         if index == 1:
             require(reader.local(cohort.seat / ("claim-" + manifest["run_id"] + ".json")) == manifest,
                     "CLAIM_MISMATCH")
+            anchor = reader.local(cohort.seat / ("completed-" + manifest["inputs"] + ".json"))
+            require(anchor == dict(queue=expected["content_sha256"], manifest=digest(manifest),
+                                   not_authority=True), "QUEUE_ANCHOR")
             require(reader.local(root / "benchmark.json") == item.comparison and
                     item.comparison["content_sha256"] == expected["benchmark"], "BENCHMARK_MISMATCH")
-        for attempt in item.attempts:
+            withdrawal = reader.local(cohort.output.parent / "withdrawn.json")
+            require(digest(withdrawal) == item.comparison["withdrawal_shortlist"]["source"], "WITHDRAWAL_BINDING")
+        for attempt, proof in zip(item.attempts, item.proofs, strict=True):
             source = attempt["feedback"]["source"]
             key = source["instrument"] + "-" + source["timeframe"]
             require(reader.local(root / f"attempt{index}-{key}.json") == attempt, "ATTEMPT_MISMATCH")
+            originals = dict(handoff=proof["handoff"].model_dump(mode="json"),
+                             mapping=proof["result"]["prepared"],
+                             population=proof["result"]["fixture_observation"]["population"])
+            for name, original in originals.items():
+                require(reader.local(root / key / (name + ".json"), 4_000_000) == original, "EXPORT_MISMATCH")
             require(reader.local(root / f"claim{index}-{key}.json") ==
                     dict(round=index, cell=[source["instrument"], source["timeframe"]],
                          candidate=attempt["feedback"]["candidate"],

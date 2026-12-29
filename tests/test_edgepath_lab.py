@@ -98,6 +98,36 @@ def test_quota(tmp_path, monkeypatch):
         lab.check_space(tmp_path)
 
 
+def test_interrupted_dispatch(tmp_path, monkeypatch):
+    """Only the refusal path uses stubs. A failed lease must never invoke the runner."""
+    from tools.research_advisory import edgepath_quantitative_review as quantitative
+    home = tmp_path/"lab"
+    (home/"one").mkdir(parents=True)
+    first = reader.Cohort({"end_ms": START, "inputs": []}, (), tmp_path, home/"one"/"review.json",
+                          home/"one"/"literature.json", tmp_path)
+    manifest = {"run_id": "a"*64, "source": "b"*64}
+    trial = dict(id="fixture-claim", state="SELECTED",
+                 candidate=dict(key=["BTCUSDT", 1, "15m"], graph=["bar_return"]))
+    verified = quantitative.Review(dict(trials=[trial]), {})
+    monkeypatch.setattr(lab, "validate", lambda *args: None)
+    monkeypatch.setattr(quantitative, "review", lambda *args: verified)
+    monkeypatch.setattr(reader, "plan", lambda *args: reader.seal(
+        {"submitted": [{"cell": ["BTCUSDT", "15m"], "candidate": trial["id"]}]}))
+    calls = []
+    def interrupted(*args):
+        calls.append(args[2])
+        raise TimeoutError("fixture interruption")
+    args = dict(root=home, first=first, manifest=manifest, second=None, lease=interrupted, human_invocation=True)
+    with pytest.raises(TimeoutError):
+        lab.run(**args)
+    hold = reader.local(home/"hold.json")
+    assert hold["state"] == "HOLD" and hold["stage"] == "LEASE" and hold["completed_rounds"] == 0
+    assert hold["attempts"][0]["candidate"] == trial["id"]
+    with pytest.raises(Rejected, match="OUTPUT_EXISTS"):
+        lab.run(**args)
+    assert calls == [("BTCUSDT", "15m")] and not (home/"queue.json").exists()
+
+
 @pytest.mark.parametrize("field,value", [("disagreement", True), ("duplicate", True),
                                           ("synthetic", False), ("decision", "HOLD")])
 def test_director_gate(field, value):
@@ -162,18 +192,13 @@ def test_lab(tmp_path, monkeypatch, authority_db):
                             contract=contract, repo_sha=contract.repo_sha) as custody:
             yield dict(handoff=handoff, custody=custody, repo=repo, created_at_utc=fixture.CREATED)
             assert custody.receipt
-        write_json(path/"handoff.json", handoff.model_dump(mode="json"))
 
     args = dict(root=home, first=first, manifest=manifest, second=second, lease=lease, human_invocation=True)
     rounds, queue = lab.run(**args)
     for item in rounds:
-        for attempt, proof in zip(item.attempts, item.proofs, strict=True):
+        for attempt in item.attempts:
             feedback = attempt["feedback"]
-            result = proof["result"]
             symbol, clock = feedback["source"]["instrument"], feedback["source"]["timeframe"]
-            path = home/f"{symbol}-{clock}"
-            write_json(path/"population.json", result["fixture_observation"]["population"])
-            write_json(path/"mapping.json", result["prepared"])
             print("U04_FLOW", symbol, clock, attempt["flow_id"])
     assert queue["cells"] == 3 and queue["variants"] == 6 and queue["qualification"] == "UNKNOWN"
     assert queue["not_authority"] is True and queue["real_scientific_trials"] == 0
@@ -185,10 +210,15 @@ def test_lab(tmp_path, monkeypatch, authority_db):
         lab.run(**args)
     clock = rounds[1].cohort.request["end_ms"]+4000
     assert lab.read(root=home, rounds=rounds, expected=queue, cutoff=clock) == queue
+    records = [reader.local(home/f"memory{i}.json") for i in (1, 2)]
+    assert reader.observe(records, clock, rounds[0].comparison) == queue
+    assert reader.observe(records, clock, rounds[0].comparison) == queue
     with pytest.raises(Rejected, match="QUEUE_WINDOW"):
         reader.observe([reader.local(home/f"memory{i}.json") for i in (1,2)], queue["lesson"]["expires"],
                        rounds[0].comparison)
     for filename, reason in (("benchmark.json", "BENCHMARK_MISMATCH"),
+                             ("BTCUSDT-15m/population.json", "EXPORT_MISMATCH"),
+                             ("one/withdrawn.json", "WITHDRAWAL_BINDING"),
                              ("attempt1-BTCUSDT-15m.json", "ATTEMPT_MISMATCH")):
         path = home/filename
         original = path.read_bytes()
@@ -209,6 +239,10 @@ def test_lab(tmp_path, monkeypatch, authority_db):
     path.write_bytes(encoded(revised))
     with pytest.raises(Rejected, match="BENCHMARK_MISMATCH"):
         lab.read(root=home, rounds=(replace(rounds[0], comparison=revised), rounds[1]), expected=queue, cutoff=clock)
+    altered = reader.seal(dict({k:v for k,v in queue.items() if k!="content_sha256"},
+                               benchmark=revised["content_sha256"]))
+    with pytest.raises(Rejected, match="QUEUE_ANCHOR"):
+        lab.read(root=home, rounds=(replace(rounds[0], comparison=revised), rounds[1]), expected=altered, cutoff=clock)
     path.write_bytes(original)
     with pytest.raises(Rejected, match="INCOMPLETE_RUN"):
         lab.read(root=home, rounds=rounds[:1], expected=queue, cutoff=clock)

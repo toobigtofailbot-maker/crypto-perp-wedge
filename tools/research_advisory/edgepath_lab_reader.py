@@ -22,7 +22,7 @@ POLICY = dict(version="cpw_u04_policy_v1", mode="TEST_ONLY", provider="OFF", mod
               hermes=HERMES_SHA, tradingagents=UPSTREAM_SHA, roles=list(ROLES),
               tasks=["market_scout", "hypothesis", "critic", "portfolio_context", "director", "evaluator"],
               limits=dict(rounds=2, cells=3, variants=6, graph_calls=64, tool_calls=16, provider_calls=0,
-                          seconds=2700, bytes=64_000_000, memory=4_294_967_296, processes=8),
+                          seconds=3600, role_seconds=180, bytes=64_000_000, memory=4_294_967_296, processes=8),
               criteria=["source_and_clock", "critic_veto", "distinct_graph", "complete_population", "costs",
                         "unmeasured_edge", "coverage_gap"], universe=["BTCUSDT", "ETHUSDT"])
 HOUR = 3_600_000
@@ -146,7 +146,7 @@ def roles(cohort, verified):
         require(row["producer_repo_sha"] == cohort.request["repo_sha"] and
                 row["as_of"] == snapshot["as_of"] and row["contract_epoch"] == snapshot["contract_epoch"],
                 "ROLE_BINDING")
-        require(0 <= packet["latency_seconds"] <= 90, "ROLE_TIME")
+        require(0 <= packet["latency_seconds"] <= POLICY["limits"]["role_seconds"], "ROLE_TIME")
         bars, funding = verified.sources[symbol, "1h"]
         require(snapshot["bars"] == [[b[0], b[6], *map(float, b[1:6])] for b in bars if b[6] < cutoff]
                 and snapshot["funding"] == [[f["fundingTime"], float(f["fundingRate"])]

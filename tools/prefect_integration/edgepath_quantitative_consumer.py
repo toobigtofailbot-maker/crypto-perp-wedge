@@ -1,5 +1,5 @@
 """Single-use local fixture flow. Never pass custody or a DSN to Prefect."""
-from prefect import flow
+from prefect import flow, runtime
 
 from tools.hermes.a1_shadow.contracts import require
 from tools.research_advisory.edgepath_quantitative_native import consume
@@ -15,10 +15,13 @@ def run_fixture(*, human_invocation=False, **arguments):
     def manual():
         _local_prefect()
         try:
-            result.append(consume(human_invocation=True, **arguments))
+            feedback, native = consume(human_invocation=True, **arguments)
+            result.append((feedback, native, runtime.flow_run.id))
         except Exception:
             raise RuntimeError("U03 HOLD: reconcile before further action") from None
 
     manual()
     require(len(result) == 1, "HOLD")
-    return result[0]
+    feedback, native, run_id = result[0]
+    require(bool(run_id), "MISSING_FLOW_ID")
+    return feedback, native, run_id

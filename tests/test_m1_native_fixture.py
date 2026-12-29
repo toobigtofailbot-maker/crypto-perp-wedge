@@ -84,8 +84,8 @@ def _objects(repo, symbol, clock, *, historical=False, fixture_rows=None):
 def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
                protected_start=END + 10 * 86_400_000, historical=False,
                native_parent=None, source_transform=None, fixture_rows=None, fixture_window=None,
-               fixture_trend=None):
-    if historical and any(v is not None for v in (fixture_rows, fixture_window, fixture_trend)):
+               fixture_center=None):
+    if historical and any(v is not None for v in (fixture_rows, fixture_window, fixture_center)):
         raise ValueError("TEST_ONLY injection")
     repo, intent, envelope, request = fixture_inputs(tmp_path)
     _metadata(repo, symbol, clock)
@@ -166,10 +166,11 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
         domains = [dict(name=p["name"], kind="int", required=True, low=min(p["allowed_values"]),
                         high=max(p["allowed_values"]), step=p["allowed_values"][1] - p["allowed_values"][0], choices=[])
                    for p in parameters]
-    if fixture_trend is not None:
-        if fixture_trend not in (100, 200) or native_parent is not None:
+    if fixture_center is not None:
+        if fixture_center not in (50, 100) or native_parent is not None:
             raise ValueError("unsupported fixture domain")
-        domains[-1].update(low=fixture_trend, high=fixture_trend)
+        domains[0].update(low=fixture_center, high=fixture_center)
+        domains[-1].update(low=100, high=100)
     env = envelope.model_dump(mode="json")
     env["repo_sha"] = head
     env["surface"].update(instruments=[symbol], timeframes=[clock], strategy_spec_ids=[spec_id],
@@ -199,6 +200,8 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
     intent = intent.model_copy(update={"content_sha256": semantic_content_sha256(intent)})
     payload = request.model_dump(mode="json")
     prefix = "FIXTURE-HISTORICAL" if historical else "TEST-ONLY"
+    if fixture_center is not None:
+        payload.update(max_proposals=2, max_scientific_trials=2, recovery_limit=0, seed=17)
     payload.update(campaign_id=f"{prefix}-CAMPAIGN", search_id=f"{prefix}-SEARCH",
                    intent_sha256=intent.content_sha256, strategy_spec_id=spec_id,
                    strategy_spec_evidence=binding(spec_path), data_identity=source.identity,

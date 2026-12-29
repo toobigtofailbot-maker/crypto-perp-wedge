@@ -111,3 +111,23 @@ def test_tamper(tmp_path):
     inputs = [c.Inputs(tmp_path/"request.json", tmp_path/"capture", batch)]
     with pytest.raises(Rejected, match="BATCH_MISMATCH"):
         review.assemble({}, inputs)
+
+
+def test_worker_failure_keeps_all_attempts(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from tools.hermes.a1_shadow.contracts import digest
+    request, inputs = generated(tmp_path)
+    def fail(*args):
+        raise Rejected("WORKER_DISABLED")
+    monkeypatch.setattr(review, "run_worker", fail)
+    result = review.review(request, inputs, tmp_path).report
+    assert result["counts"]["states"]["Rejected"] == 8
+    assert result["counts"]["native_pending"] == 0 and len(result["trials"]) == 16
+    changed = deepcopy(result)
+    changed["trials"][0]["state"] = "SELECTED"
+    changed.pop("content_sha256")
+    changed["content_sha256"] = digest(changed)
+    output = tmp_path / "forged.json"
+    output.write_bytes(encoded(changed))
+    with pytest.raises(Rejected, match="REVIEW_MISMATCH"):
+        review.load_verified(request, inputs, tmp_path, output)

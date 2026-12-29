@@ -63,11 +63,11 @@ def test_real_worker():
     counterfactual = dict(zip((r["id"] for r in valid), result["models"][0]["predictions"]))
     assert review.score(p,result,counterfactual)["selected"] == 0
     from tools.research_advisory.edgepath_quantitative_native import choice
-    def trend(selected):
+    def center(selected):
         trial = dict(state="SELECTED",id=digest(selected),
                      candidate=dict(key=["BTCUSDT",1,"15m"],graph=c.POLICY["features"][:selected+1]))
         return choice(review.Review(dict(trials=[trial]),{}),"BTCUSDT","15m")[1]
-    assert trend(decision["selected"]) == 200 and trend(0) == 100
+    assert center(decision["selected"]) == 100 and center(0) == 50
     print("U03_NUMERIC", result, decision)
     for key in ("ic","ids","models"):
         bad = copy.deepcopy(result)
@@ -85,6 +85,28 @@ def test_real_worker():
 def test_worker_removal(tmp_path):
     with pytest.raises(Rejected, match="WORKER_PATH"):
         review.run_worker(packet(), tmp_path)
+
+
+def test_worker_rejects_incomplete_and_unsafe(tmp_path):
+    sample = packet()
+    sample["rows"].pop()
+    with pytest.raises(Rejected, match="SAMPLE_COUNT"):
+        review.run_worker(sample, tmp_path)
+    with pytest.raises(Rejected, match="PATH_TRAVERSAL"):
+        review.run_worker(packet(), tmp_path / ".." / "other")
+    with pytest.raises(PermissionError, match="write"):
+        worker.deny("open", ("out", "w", os.O_CREAT | os.O_WRONLY))
+
+
+def test_worker_denial_in_child(tmp_path):
+    import subprocess
+    script = Path(worker.__file__)
+    command = ("import runpy,sys,socket; ns=runpy.run_path(sys.argv[1]); "
+               "sys.addaudithook(ns['deny']);socket.socket()")
+    import sys
+    result = subprocess.run([sys.executable,"-I","-B","-c",command,str(script)],
+                            cwd=tmp_path, capture_output=True, timeout=20)
+    assert result.returncode != 0 and b"PermissionError: socket.__new__" in result.stderr
 
 
 def test_timeout(monkeypatch):

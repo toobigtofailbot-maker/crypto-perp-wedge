@@ -19,8 +19,9 @@ def choice(verified, symbol, clock):
     trial = matches[0]
     graph = trial["candidate"]["graph"]
     require(graph in (["bar_return"], ["bar_return", "funding_realized_rate"]), "UNSUPPORTED_NATIVE_STRUCTURE")
-    trend = 100 if len(graph) == 1 else 200
-    return trial["id"], trend
+    center = 50 if len(graph) == 1 else 100
+    require(trial.get("center", center) == center, "DOMAIN")
+    return trial["id"], center
 
 
 def source_hashes(verified, symbol, clock):
@@ -36,31 +37,44 @@ def check(verified, request, handoff, custody, repo):
     require(type(custody) is gate.HistoricalLease and type(custody.request) is gate.M1Request
             and custody._root == repo.resolve(strict=True) and custody.receipt is None
             and custody.study is None and custody._leases, "FIXTURE_LEASE")
-    native = custody.request
+    contract, candidate = binding(verified, request, handoff, custody.request)
+    custody.verify_unchanged()
+    replay_handoff(handoff, store=custody._gate.store, repo_root=repo)
+    return contract, candidate
+
+
+def binding(verified, request, handoff, native):
+    require(type(native) is gate.M1Request, "FIXTURE_MODE")
     source = native.source
     contract = contract_from_payload(handoff.frozen_contract.model_dump(mode="json"))
     require(type(source) is M1Source and contract.data_version == M1_VERSION
             and contract.contract_hash == handoff.contract_hash == native.contract_hash
-            and contract.data_identity == source.identity == native.data_identity
+            and contract.data_identity == native.data_identity
             and contract.repo_sha == native.repo_sha and contract.strategy_spec_id == "STRAT-SPEC-0003"
             and handoff.resulting_denominator == handoff.requested_wave_count == 2, "CONTRACT")
-    candidate, trend = choice(verified, source.instrument, source.timeframe)
+    candidate, center = choice(verified, source.instrument, source.timeframe)
+    require((source.instrument,source.timeframe) == (native.instrument,native.timeframe), "CELL")
+    require(len(verified.sources[source.instrument, source.timeframe][0]) >= 120, "WARMUP")
+    require(source.epoch_id == f"TEST-EPOCH-{source.instrument}" and source.epoch_window == source.effective_window,
+            "EPOCH")
     require((source.ohlcv_sha256, source.funding_sha256) ==
             source_hashes(verified, source.instrument, source.timeframe), "SOURCE_BYTES")
     require((source.effective_window.start_ms, source.effective_window.end_ms) ==
             (request["start_ms"], request["end_ms"]), "SOURCE_WINDOW")
     require(source.costs.model_dump() == dict(qualification="TEST_ONLY", fee_bps_taker=5,
             fee_bps_maker=2, slippage_bps=3, funding_notional="entry_price"), "COSTS")
+    require(source.identity == native.data_identity, "SOURCE_IDENTITY")
     domains = {p.name: (p.low, p.high, p.step) for p in handoff.frozen_contract.parameter_space}
-    require(domains == {"center_lookback_bars": (50,100,50), "vol_lookback_bars": (30,50,20),
-                       "trend_lookback_bars": (trend,trend,100)}, "DOMAIN")
-    require(all(p.params.get("trend_lookback_bars") == trend for p in handoff.proposal_records
-                if p.status == "ACCEPTED_FOR_SCIENTIFIC_EXECUTION"), "PROPOSAL")
+    require(domains == {"center_lookback_bars": (center,center,50), "vol_lookback_bars": (30,50,20),
+                       "trend_lookback_bars": (100,100,100)}, "DOMAIN")
+    require(contract.seed == 17 and contract.max_proposals == contract.max_scientific_trials == 2 and
+            len(handoff.proposal_records) == 2 and all(
+            p.status == "ACCEPTED_FOR_SCIENTIFIC_EXECUTION" and p.params.get("center_lookback_bars") == center
+            and p.params.get("trend_lookback_bars") == 100 for p in handoff.proposal_records), "PROPOSAL")
+    require({p.params.get("vol_lookback_bars") for p in handoff.proposal_records} == {30, 50}, "VARIANTS")
     require(native.search_id == contract.search_id and native.campaign_id == contract.campaign_id
             and native.strategy_spec_hash == contract.strategy_spec_hash
             and native.envelope_sha256 == contract.envelope_content_sha256, "CUSTODY_BINDING")
-    custody.verify_unchanged()
-    replay_handoff(handoff, store=custody._gate.store, repo_root=repo)
     return contract, candidate
 
 
@@ -88,6 +102,8 @@ def feedback_for(verified, candidate, contract, handoff, reader, result):
         count = verify_m1_fixture_population(reader, contract, result["prepared"], observation)
         require(count == 2 and observation["real_scientific_trials"] == 0, "DENOMINATOR")
         feedback.update(source=observation["execution"]["source"],
+                        proposals=[dict(id=p.proposal_id, status=p.status, params=p.params,
+                                        fingerprint=p.params_fingerprint) for p in handoff.proposal_records],
                         mapping=observation["execution"]["mapping_sha256"],
                         population=observation["population_sha256"],
                         custody=digest(observation["custody_receipt"]), count=count,
@@ -97,18 +113,42 @@ def feedback_for(verified, candidate, contract, handoff, reader, result):
     return feedback
 
 
+def aggregate(verified, feedback):
+    """Combine already verified returns. A missing cell remains explicitly blocked."""
+    selected = {t["id"] for t in verified.report["trials"] if t["state"] == "SELECTED"}
+    by_id = {}
+    for item in feedback:
+        identity = item["candidate"]
+        require(identity in selected and identity not in by_id and
+                item["review"] == verified.report["content_sha256"] and
+                item["content_sha256"] == digest({k: v for k, v in item.items() if k != "content_sha256"})
+                and item["real_scientific_trials"] == 0, "FEEDBACK_SET")
+        by_id[identity] = item
+    variants = [v for item in feedback for v in item.get("variants", [])]
+    counts = dict(requested=len(verified.report["rows"]), candidates=len(verified.report["trials"]),
+                  accepted=sum(x["runner_calls"] == 1 for x in feedback),
+                  blocked=len(selected) - sum(x["runner_calls"] == 1 for x in feedback),
+                  completed=sum(x["disposition"] == "research_insufficient_evidence" for x in feedback),
+                  invalid=sum(v["status"] == "invalid" for v in variants),
+                  failed=sum(v["status"] == "failed" for v in variants),
+                  skipped=len(selected - by_id.keys()), variants=len(variants))
+    result = dict(schema="cpw_u03_native_batch_v1", review=verified.report["content_sha256"],
+                  counts=counts, missing=sorted(selected - by_id.keys()), results=[by_id[k] for k in sorted(by_id)],
+                  qualification="UNKNOWN", real_scientific_trials=0)
+    result["content_sha256"] = digest(result)
+    return result
+
+
 def verify_feedback(*, request, inputs, runtime, output, handoff, reader, result, expected):
     """Read-only replay against durable native custody, without a new lease or dispatch."""
     verified = load_verified(request, inputs, runtime, output)
     handoff = validate_handoff(handoff)
-    contract = contract_from_payload(handoff.frozen_contract.model_dump(mode="json"))
     require(result["runner_calls"] == 1, "NO_NATIVE_POPULATION")
-    source = M1Source.model_validate_json(encoded(result["fixture_observation"]["execution"]["source"]))
-    candidate, trend = choice(verified, source.instrument, source.timeframe)
-    require((source.ohlcv_sha256, source.funding_sha256) ==
-            source_hashes(verified, source.instrument, source.timeframe), "SOURCE_BYTES")
-    require(all(p.params.get("trend_lookback_bars") == trend for p in handoff.proposal_records
-                if p.status == "ACCEPTED_FOR_SCIENTIFIC_EXECUTION"), "PROPOSAL")
+    native = reader.verify_commit(result["fixture_observation"]["custody_receipt"])
+    contract, candidate = binding(verified, request, handoff, native)
+    require(result["real_scientific_trials"] == 0 and result["noncanonical"] is True
+            and result["disposition"] == ("research_failed" if result["fixture_observation"]["aborted"]
+                                          else "research_insufficient_evidence"), "DISPOSITION")
     replay_handoff(handoff, store=reader.store, repo_root=reader.root)
     actual = feedback_for(verified, candidate, contract, handoff, reader, result)
     require(encoded(actual) == encoded(expected), "FEEDBACK_MISMATCH")

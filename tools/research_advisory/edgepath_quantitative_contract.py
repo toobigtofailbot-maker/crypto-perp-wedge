@@ -19,6 +19,7 @@ POLICY = {
     "model": "ridge alpha=0.01", "selection": "lower validation MSE, baseline on tie, reject abs IC >= .99",
     "budget": {"attempts": 2, "native_variants": 2, "seconds": 90, "memory_bytes": 1_610_612_736},
     "native": "cpw_m1_fixture_source_v1", "mode": "TEST_ONLY",
+    "mapping": {"center": [50, 100], "trend": 100, "volatility": [30, 50], "minimum_bars": 120},
 }
 
 

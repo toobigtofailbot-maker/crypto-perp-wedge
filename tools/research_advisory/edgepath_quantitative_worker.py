@@ -17,11 +17,17 @@ def sha(data):
 
 def tree(folder):
     files = {}
-    for path in sorted(folder.rglob("*")):
-        if path.lstat().st_file_attributes & 0x400:
-            raise ValueError("linked code")
-        if path.is_file() and path.suffix not in (".pyc", ".pyo"):
-            files[path.relative_to(folder).as_posix()] = sha(path.read_bytes())
+    pending = [folder]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.stat(follow_symlinks=False).st_file_attributes & 0x400:
+                    raise ValueError("linked code")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif not entry.name.endswith((".pyc", ".pyo")):
+                    path = Path(entry.path)
+                    files[path.relative_to(folder).as_posix()] = sha(path.read_bytes())
     return files
 
 
@@ -113,7 +119,10 @@ def main():
     # Optional Qlib model modules print import notices to stdout.
     stream = sys.stdout
     sys.stdout = sys.stderr
-    output = json.dumps(compute(json.loads(raw)), allow_nan=False, separators=(",", ":")).encode()
+    packet = json.loads(raw)
+    if not 112 <= len(packet["rows"]) <= 448 or any(len(r["id"]) != 64 for r in packet["rows"]):
+        raise ValueError("packet shape")
+    output = json.dumps(compute(packet), allow_nan=False, separators=(",", ":")).encode()
     if len(output) > CAP:
         raise ValueError("result size")
     stream.buffer.write(output)

@@ -259,11 +259,13 @@ def review(request, inputs, runtime):
                              falsifier="validation loss fails to improve", policy=c.POLICY,
                              source=digest(request), lineage=digest(rows), worker=outcome.get("packet"))
             reason = rows[0].get("blocked") or outcome.get("failure")
+            if not reason and len(sources[key[0], clock][0]) < c.POLICY["mapping"]["minimum_bars"]:
+                reason = "INSUFFICIENT_NATIVE_WARMUP"
             if not reason:
                 decision = outcome["decision"]
                 reason = ("REDUNDANT" if n and decision["redundant"] else
                           "SELECTED" if n == decision["selected"] else "NOT_SELECTED")
-            trials.append(dict(id=digest(candidate), candidate=candidate, state=reason,
+            trials.append(dict(id=digest(candidate), candidate=candidate, state=reason, center=(50,100)[n],
                                native_state="PENDING_FIXTURE" if reason == "SELECTED" else "BLOCKED"))
     report = dict(schema="cpw_u03_quantitative_review_v1", request=digest(request), rows=ledger,
                   outcomes=outcomes, trials=trials, counts=dict(cells=len(ledger), candidates=len(trials),
@@ -277,6 +279,9 @@ def review(request, inputs, runtime):
 
 def load_verified(request, inputs, runtime, output):
     claimed = c.read(output)
+    require(isinstance(claimed, dict) and claimed.get("request") == digest(request)
+            and claimed.get("content_sha256") == digest({k:v for k,v in claimed.items() if k != "content_sha256"}),
+            "REVIEW_MISMATCH")
     rebuilt = review(request, inputs, runtime)
     require(encoded(claimed) == encoded(rebuilt.report), "REVIEW_MISMATCH")
     return rebuilt

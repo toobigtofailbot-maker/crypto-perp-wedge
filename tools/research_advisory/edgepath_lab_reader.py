@@ -103,6 +103,11 @@ class Cohort:
         return dict(request=self.request, inputs=self.inputs, runtime=self.runtime, output=self.output)
 
 
+def admissible(info):
+    return (info["decision"] == "REVIEW_QUEUE_ONLY" and info["synthetic"] is True
+            and not info["duplicate"] and not info["disagreement"])
+
+
 def roles(cohort, verified):
     """Rebuild the native reader decision and its exact graph and profile identities."""
     pairs = {i.a1 for i in cohort.inputs}
@@ -117,8 +122,8 @@ def roles(cohort, verified):
         symbol = row["symbol"]
         require(symbol in POLICY["universe"] and symbol not in context, "ROLE_CELL")
         info = row["observation"]
-        require(row["disposition"] == "VERIFIED_REVIEW_QUEUE_ONLY" and info["synthetic"] is True
-                and not info["duplicate"] and not info["disagreement"] and not info["source_observed_after_as_of"],
+        require(row["disposition"] == "VERIFIED_REVIEW_QUEUE_ONLY" and admissible(info)
+                and not info["source_observed_after_as_of"],
                 "ROLE_HOLD")
         cutoff = int(utc(row["as_of"]).timestamp() * 1000)
         matches = [r for r in verified.report["rows"] if r["key"] ==
@@ -215,9 +220,11 @@ def plan(cohort, verified, source_hash, previous=None, *, baseline=False):
                      submitted=submitted, baseline=baseline, previous=previous["content_sha256"] if previous and not baseline else None,
                      not_authority=True))
 
-def evaluate(cohort, proposal, proofs, previous=None, *, attempts, expected=None):
+def evaluate(cohort, proposal, proofs, previous=None, *, attempts, verified, expected=None):
     """Re-read native custody before deriving the lesson. Missing selected cells remain visible."""
     from tools.research_advisory import edgepath_quantitative_native as native
+    require(verified.report == local(cohort.output, 4_000_000), "REVIEW_MISMATCH")
+    require(proposal == plan(cohort, verified, proposal["source"], previous), "PROPOSAL_MISMATCH")
     batch = native.aggregate(**cohort.original(), proofs=proofs, expected=expected)
     require(len(attempts) == len(proofs) == len({a["flow_id"] for a in attempts}) and
             all(a["feedback"] == p["expected"] for a,p in zip(attempts,proofs,strict=True)), "ATTEMPT_SET")
@@ -250,6 +257,9 @@ def evaluate(cohort, proposal, proofs, previous=None, *, attempts, expected=None
                             costs=[{k:v["metrics"][k] for k in ("fees","slippage","funding")} for v in variants]))
     assessment = seal(dict(schema="cpw_u04_evaluation_v1", evaluator="independent_native_reader",
                            attempts=[digest(a) for a in attempts], flows=[a["flow_id"] for a in attempts],
+                           denominator=batch["counts"], missing=batch["missing"],
+                           backlog=[dict(candidate=t["candidate"], cell=t["cell"], state=t["state"])
+                                    for t in proposal["backlog"]],
                            request=proposal["content_sha256"], aggregate=batch["content_sha256"],
                            results=results, qualification="UNKNOWN", real_scientific_trials=0,
                            edge="UNMEASURED", label_maturity="FIXTURE_ONLY", decision="ABSTAIN"))
@@ -281,11 +291,16 @@ def retrieve(path, original, cutoff):
     return entry
 
 
-def observe(records, cutoff):
+def observe(records, cutoff, comparison):
     """U06 receives a review queue with no registry, promotion or allocation rights."""
     require(len(records) == 2 and records[1]["previous"] == records[0]["content_sha256"]
             and records[1]["cutoff"] <= cutoff < records[0]["lesson"]["expires"], "QUEUE_WINDOW")
+    checked(comparison, "BENCHMARK_MISMATCH")
+    require(comparison["input"] == records[0]["request"]
+            and comparison["evaluation"] == records[0]["assessment"]["content_sha256"], "BENCHMARK_BINDING")
     return seal(dict(schema="cpw_u04_queue_v1", mode="TEST_ONLY", not_authority=True,
+                     status="ADVISORY_ONLY", expires=records[0]["lesson"]["expires"],
+                     benchmark=comparison["content_sha256"],
                      disposition="REVIEW_QUEUE_ONLY", qualification="UNKNOWN", real_scientific_trials=0,
                      requests=[r["request"] for r in records], feedback=[r["assessment"] for r in records],
                      lesson=records[0]["lesson"], required_rights="FIXTURE_REVIEW",
@@ -336,6 +351,7 @@ def benchmark(cohort, proposal, record, proofs, verified):
     from tools.research_autonomy.handoff import validate_handoff
     from tools.research_autonomy.contract_builder import contract_from_payload
     from tools.research_autonomy.historical_source_gate import Refused
+    from tools.research_runner.run_offline_sweep import OfflineSweepError
 
     task = proposal["submitted"][0]
     symbol, clock = task["cell"]
@@ -350,8 +366,12 @@ def benchmark(cohort, proposal, record, proofs, verified):
     source = next(x for x in local(cohort.source) if x["symbol"] == symbol)
     withdrawal = seal(dict({k:v for k,v in source.items() if k != "content_sha256"},
                            version=2, status="WITHDRAWN", first_seen=proposal["cutoff"]))
-    withdrawn = [source, withdrawal]
+    withdrawn = [*local(cohort.source), withdrawal]
     write_json(root / "withdrawn.json", withdrawn)
+    from dataclasses import replace
+    # The actual shortlist must change when the first selected market is withdrawn.
+    alternate = plan(replace(cohort, source=root/"withdrawn.json"), verified, digest(withdrawn))
+    require(all(t["cell"][0] != symbol for t in alternate["submitted"]), "WITHDRAWAL_IGNORED")
     batch = local(cohort.inputs[0].batch, 4_000_000)
     row, label = batch["cells"][0], batch["labels"][0]
     missing = dict(label, state="PENDING", reason="NEXT_BAR_NOT_CLOSED", outcome=None)
@@ -389,7 +409,7 @@ def benchmark(cohort, proposal, record, proofs, verified):
             elif name == "forged_cost":
                 try:
                     verify_m1_fixture_population(proof["reader"], contract, result["prepared"], forged)
-                except (EvidenceBlocked, Refused, ValueError):
+                except (EvidenceBlocked, Refused, OfflineSweepError):
                     reasons.append("POPULATION_REFUSED")
             elif name == "missing_label":
                 check = quantitative.observation(row, missing, verified.sources, cohort.request["start_ms"], "train")
@@ -399,7 +419,7 @@ def benchmark(cohort, proposal, record, proofs, verified):
                 advisory = a1_consumer.consume(veto_packet if name == "veto" else packet, snapshot,
                                                repo_sha=cohort.request["repo_sha"], admitted=POLICY["universe"],
                                                clock=snapshot["as_of"])
-                if advisory["decision"] != "REVIEW_QUEUE_ONLY" or advisory["disagreement"]:
+                if not admissible(advisory):
                     reasons.append(advisory["reason"])
             sample[arm] = "HOLD" if reasons else "REVIEW"
             sample[arm+"_reasons"] = reasons
@@ -412,7 +432,8 @@ def benchmark(cohort, proposal, record, proofs, verified):
     env = {k:os.environ[k] for k in ("SystemRoot","WINDIR","PATH") if k in os.environ}
     env.update(USERPROFILE=str(home), HOME=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                TEMP=str(home), TMP=str(home), INSPECT_EVAL_DISPLAY="none")
-    code = ("import sys, json;sys.path[:0]=sys.argv[1:3];"
+    code = ("import sys, json, socket;sys.path[:0]=sys.argv[1:3];"
+            "socket.socket.connect=socket.socket.connect_ex=socket.getaddrinfo=lambda *a,**k: (_ for _ in ()).throw(PermissionError());"
             "from tools.research_advisory.edgepath_lab_reader import score_offline;"
             "print(json.dumps(score_offline(json.load(sys.stdin))))")
     run = subprocess.run([*command, "-c", code, str(Path(__file__).resolve().parents[2]), str(site)],
@@ -420,7 +441,10 @@ def benchmark(cohort, proposal, record, proofs, verified):
                          cwd=home, env=env, timeout=60)
     require(run.returncode == 0 and len(run.stdout) <= 8192, "INSPECT_FAILED")
     scores = json.loads(run.stdout)
+    require(all(s["correct"] == (x[s["arm"]] == x["target"])
+                for x in samples for s in scores if s["task"] == x["id"]), "SCORE_MISMATCH")
     require(len(scores) == 2*len(samples), "SCORE_COUNT")
     return seal(dict(schema="cpw_u04_benchmark_v1", input=proposal["content_sha256"],
                      evaluation=record["assessment"]["content_sha256"], samples=samples, scores=scores,
+                     withdrawal_shortlist=alternate,
                      scorer="inspect-ai 0.3.298 match exact", origin=graph.FIXTURE, provider_calls=0))

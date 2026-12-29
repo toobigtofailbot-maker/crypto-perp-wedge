@@ -80,6 +80,8 @@ def run(*, root, first, manifest, second, lease, human_invocation=False):
     write_json(new_output(first.seat / ("claim-" + manifest["run_id"] + ".json")), manifest)
     write_json(new_output(root / "started.json"), manifest)
     rounds, records = [], []
+    attempts_started = []
+    stage = "START"
     cohort = first
     try:
         for index in (1, 2):
@@ -110,8 +112,13 @@ def run(*, root, first, manifest, second, lease, human_invocation=False):
                 cell = task["cell"]
                 candidate, center = native.choice(verified, *cell)
                 require(candidate == task["candidate"], "CANDIDATE")
+                stage = "LEASE"
+                started = dict(round=index, cell=cell, candidate=candidate, request=proposal["content_sha256"])
+                write_json(new_output(root / f"claim{index}-{cell[0]}-{cell[1]}.json"), started)
+                attempts_started.append(started)
                 from tools.prefect_integration.edgepath_quantitative_consumer import run_fixture
                 with lease(cohort, verified, tuple(cell), center) as grant:
+                    stage = "PREFECT"
                     feedback, result, flow_id = run_fixture(**cohort.original(), **grant, human_invocation=True)
                     proof = dict(handoff=grant["handoff"], reader=grant["custody"]._gate,
                                  result=result, expected=feedback)
@@ -121,27 +128,31 @@ def run(*, root, first, manifest, second, lease, human_invocation=False):
                 write_json(new_output(root / f"attempt{index}-{cell[0]}-{cell[1]}.json"),
                            attempt)
                 attempts.append(attempt)
+                stage = "READ_BACK"
                 native.verify_feedback(**cohort.original(), **proof)
                 check_time(deadline)
                 proofs.append(proof)
-            batch, record = reader.evaluate(cohort, proposal, proofs, previous, attempts=attempts)
+            stage = "AGGREGATE"
+            batch, record = reader.evaluate(cohort, proposal, proofs, previous, attempts=attempts, verified=verified)
             check_time(deadline)
             write_json(new_output(root / f"aggregate{index}.json"), batch)
             write_json(new_output(root / f"memory{index}.json"), record)
             comparison = None
             if index == 1:
+                stage = "BENCHMARK"
                 comparison = reader.benchmark(cohort, proposal, record, proofs, verified)
                 check_time(deadline)
                 write_json(new_output(root / "benchmark.json"), comparison)
             rounds.append(Round(cohort, tuple(proofs), tuple(attempts), comparison))
             records.append(record)
-        queue = reader.observe(records, records[-1]["cutoff"])
+        queue = reader.observe(records, records[-1]["cutoff"], rounds[0].comparison)
         check_time(deadline)
         check_space(root)
         write_json(new_output(root / "queue.json"), queue)
         return tuple(rounds), queue
     except Exception as exc:
         write_json(new_output(root / "hold.json"), dict(state="HOLD", reason=type(exc).__name__,
+                                                         stage=stage, attempts=attempts_started,
                                                          completed_rounds=len(rounds), not_authority=True))
         raise
 
@@ -164,12 +175,19 @@ def read(*, root, rounds, expected, cutoff):
         if index == 1:
             require(reader.local(cohort.seat / ("claim-" + manifest["run_id"] + ".json")) == manifest,
                     "CLAIM_MISMATCH")
-            require(reader.local(root / "benchmark.json") == item.comparison, "BENCHMARK_MISMATCH")
+            require(reader.local(root / "benchmark.json") == item.comparison and
+                    item.comparison["content_sha256"] == expected["benchmark"], "BENCHMARK_MISMATCH")
         for attempt in item.attempts:
             source = attempt["feedback"]["source"]
             key = source["instrument"] + "-" + source["timeframe"]
             require(reader.local(root / f"attempt{index}-{key}.json") == attempt, "ATTEMPT_MISMATCH")
+            require(reader.local(root / f"claim{index}-{key}.json") ==
+                    dict(round=index, cell=[source["instrument"], source["timeframe"]],
+                         candidate=attempt["feedback"]["candidate"],
+                         request=reader.local(root / f"request{index}.json")["content_sha256"]),
+                    "ATTEMPT_CLAIM")
         verified = quantitative.load_verified(**cohort.original())
+        check_time(deadline)
         proposal = reader.plan(cohort, verified, manifest["source"], previous)
         require(proposal == reader.local(root / f"request{index}.json"), "REQUEST_MISMATCH")
         if previous:
@@ -177,11 +195,11 @@ def read(*, root, rounds, expected, cutoff):
             require(reader.plan(cohort, verified, manifest["source"], previous, baseline=True)
                     == reader.local(root / "baseline.json"), "BASELINE_MISMATCH")
         check_time(deadline)
-        _, record = reader.evaluate(cohort, proposal, item.proofs, previous, attempts=item.attempts,
+        _, record = reader.evaluate(cohort, proposal, item.proofs, previous, attempts=item.attempts, verified=verified,
                                     expected=reader.local(root / f"aggregate{index}.json"))
         require(record == reader.local(root / f"memory{index}.json"), "MEMORY_MISMATCH")
         records.append(record)
-    queue = reader.observe(records, cutoff)
+    queue = reader.observe(records, cutoff, rounds[0].comparison)
     check_time(deadline)
     require(queue == expected == reader.local(root / "queue.json"), "QUEUE_MISMATCH")
     return queue

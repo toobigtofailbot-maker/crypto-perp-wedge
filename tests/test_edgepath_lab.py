@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import time
+from dataclasses import replace
 import test_m1_native_fixture as fixture
 
 authority_db = fixture.authority_db
@@ -90,6 +91,21 @@ def test_default_off_and_deadline():
         lab.check_time(time.monotonic()-1)
 
 
+def test_quota(tmp_path, monkeypatch):
+    monkeypatch.setitem(reader.POLICY["limits"], "bytes", 4)
+    (tmp_path / "large").write_bytes(b"12345")
+    with pytest.raises(Rejected, match="LAB_BYTES"):
+        lab.check_space(tmp_path)
+
+
+@pytest.mark.parametrize("field,value", [("disagreement", True), ("duplicate", True),
+                                          ("synthetic", False), ("decision", "HOLD")])
+def test_director_gate(field, value):
+    info = dict(disagreement=False, duplicate=False, synthetic=True, decision="REVIEW_QUEUE_ONLY")
+    assert reader.admissible(info)
+    assert not reader.admissible(dict(info, **{field:value}))
+
+
 def test_memory_rejects_resealed(tmp_path):
     assessment = reader.seal(dict(qualification="UNKNOWN"))
     lesson = reader.seal(dict(acceptance="TEST_ONLY", expires=START+DAY,
@@ -170,7 +186,8 @@ def test_lab(tmp_path, monkeypatch, authority_db):
     clock = rounds[1].cohort.request["end_ms"]+4000
     assert lab.read(root=home, rounds=rounds, expected=queue, cutoff=clock) == queue
     with pytest.raises(Rejected, match="QUEUE_WINDOW"):
-        reader.observe([reader.local(home/f"memory{i}.json") for i in (1,2)], queue["lesson"]["expires"])
+        reader.observe([reader.local(home/f"memory{i}.json") for i in (1,2)], queue["lesson"]["expires"],
+                       rounds[0].comparison)
     for filename, reason in (("benchmark.json", "BENCHMARK_MISMATCH"),
                              ("attempt1-BTCUSDT-15m.json", "ATTEMPT_MISMATCH")):
         path = home/filename
@@ -180,4 +197,45 @@ def test_lab(tmp_path, monkeypatch, authority_db):
             lab.read(root=home, rounds=rounds, expected=queue, cutoff=clock)
         path.write_bytes(original)
     assert reader.local(home/"benchmark.json")["samples"][5]["roles_reasons"] == ["CRITIC_HOLD"]
+    assert all(t["cell"][0] == "ETHUSDT" for t in rounds[0].comparison["withdrawal_shortlist"]["submitted"])
+    assert queue["feedback"][0]["denominator"]["completed"] == 2
+    assert queue["feedback"][1]["denominator"]["completed"] == 1
+    assert len(queue["feedback"][0]["backlog"]) == len(queue["feedback"][1]["backlog"]) == 16
+    revised = deepcopy(rounds[0].comparison)
+    revised["samples"][0]["roles"] = "HOLD"
+    revised = reader.seal({k:v for k,v in revised.items() if k!="content_sha256"})
+    path = home/"benchmark.json"
+    original = path.read_bytes()
+    path.write_bytes(encoded(revised))
+    with pytest.raises(Rejected, match="BENCHMARK_MISMATCH"):
+        lab.read(root=home, rounds=(replace(rounds[0], comparison=revised), rounds[1]), expected=queue, cutoff=clock)
+    path.write_bytes(original)
+    with pytest.raises(Rejected, match="INCOMPLETE_RUN"):
+        lab.read(root=home, rounds=rounds[:1], expected=queue, cutoff=clock)
+    from tools.research_advisory import edgepath_quantitative_review as quantitative
+    batches = [reader.local(item.batch, 4_000_000) for item in first.inputs]
+    sources = quantitative.originals(first.inputs, batches, first.request)
+    verified = quantitative.Review(reader.local(first.output, 4_000_000), sources)
+    forged = deepcopy(rounds[0].proofs[0]["expected"])
+    forged["variants"][0]["metrics"]["fees"] = -1
+    forged = reader.seal({k:v for k,v in forged.items() if k!="content_sha256"})
+    with pytest.raises(Rejected, match="FEEDBACK_MISMATCH"):
+        native._verify_feedback(verified, first.request, **dict(rounds[0].proofs[0], expected=forged))
+    proposal = reader.local(home/"request1.json")
+    with pytest.raises(Rejected, match="PROPOSAL_MISMATCH"):
+        reader.evaluate(first, dict(proposal, roles={}), rounds[0].proofs,
+                        attempts=rounds[0].attempts, verified=verified)
+    with monkeypatch.context() as patch:
+        patch.setattr(native, "aggregate", None)
+        with pytest.raises(TypeError):
+            reader.evaluate(first, proposal, rounds[0].proofs, attempts=rounds[0].attempts, verified=verified)
+    with monkeypatch.context() as patch:
+        patch.setattr(quantitative, "run_worker", None)
+        with pytest.raises(TypeError):
+            quantitative.review(first.request, first.inputs, first.runtime)
+    with pytest.raises(Rejected, match="LESSON_WINDOW"):
+        reader.retrieve(home/"memory1.json", reader.local(home/"memory1.json"), queue["lesson"]["expires"])
+    # Rollback reads the prior journal event without dispatch or altering the later event.
+    prior = reader.local(home/"memory1.json")
+    assert reader.retrieve(home/"memory1.json", prior, clock)["lesson"] == queue["lesson"]
     print("U04_QUEUE", queue["content_sha256"])

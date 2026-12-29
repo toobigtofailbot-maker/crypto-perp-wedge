@@ -27,6 +27,11 @@ PINS = {
     "source": "8e148073ae1822566df6d819b7bb34ba848cefae6e2f57347a2f7cf0a09861a9",
     "python": "5f7b89a612c9b8af1d6456cdfcd1dbe5ca630849e79aebced9bee9a6694952ec",
 }
+PROFILE_HASHES = {
+    "director": "4fc5eb6a3c52677f0b6f82b84712fc829047cf9f35c9928c5d31f2b9cd9a0136",
+    "research-critic": "7d1f06fa7048353ad2b0185e8e0aa8b1fef94f95332453e2549b69fd9f42fa05",
+    "research-scout": "f74dcb8c6d87c82212252e990337e0bf9882c30ccbadf799c3fc703ffacfd58a",
+}
 
 
 def pinned_child(seat, name):
@@ -40,6 +45,9 @@ def pinned_child(seat, name):
     if name == "worker":
         source = safe_path(seat / "TradingAgents")
         require(a1.lookup(source) is not None, "GRAPH_SOURCE")
+        status = subprocess.check_output(["git", "-C", str(source), "status", "--porcelain",
+                                          "--untracked-files=all", "--ignored"], timeout=20)
+        require(not status, "SOURCE_INVENTORY")
         folders["source"] = source / "tradingagents"
     fingerprints = {}
     for key, folder in folders.items():
@@ -67,7 +75,8 @@ def profile_identity(seat):
         folder = seat / "hermes" / rel
         soul = read_plain(safe_path(folder / "SOUL.md"), 4096)
         config = read_plain(safe_path(folder / "config.yaml"), 4096)
-        require(hashlib.sha256(soul).hexdigest() == proof["profile_soul_hashes_after"][str(rel / "SOUL.md")]
+        require(hashlib.sha256(soul).hexdigest() == PROFILE_HASHES[role] ==
+                proof["profile_soul_hashes_after"][str(rel / "SOUL.md")]
                 and hashlib.sha256(config).hexdigest() ==
                 "43b1f3b2755bf69539a0134c610a924da80ea82df3c4aa3947ca103c6d39be67", "PROFILE_CHANGED")
         identities[role] = digest([IMAGE, role, soul.decode(), config.decode()])
@@ -158,6 +167,8 @@ def packet(snapshot, proof, profiles_by_role, repo_sha, latency):
             and 8 <= proof["model_calls"] <= 16 and proof["calls"] and proof["tokens"] is None,
             "GRAPH_PROVENANCE")
     state = proof["state"]
+    require(all(row["event"] in ("node", "model_start", "model_end") for row in proof["traces"]),
+            "GRAPH_EVENTS")
     require(state["final_rating"] == "Hold" and state["company_of_interest"] == snapshot["symbol"]
             and state["trade_date"] == snapshot["as_of"][:10] and state["asset_type"] == "crypto"
             and all(state["investment_debate_state"][f"{role}_history"] for role in ("bull", "bear"))

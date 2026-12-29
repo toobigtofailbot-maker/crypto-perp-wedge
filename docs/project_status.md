@@ -21,6 +21,10 @@ Startup read order:
 
 ## Current Phase / Repo State
 
+- `WP-EDGEPATH-U04-INTEGRATED-AUTONOMOUS-HERMES-RESEARCH-LAB-01` adds a manual
+  two-round research fixture with verified advisory feedback and a bounded follow-up request.
+  See `docs/status_entries/WP-EDGEPATH-U04-INTEGRATED-AUTONOMOUS-HERMES-RESEARCH-LAB-01.md`.
+
 - `WP-EDGEPATH-U03-NATIVE-QUANTITATIVE-RESEARCH-INTEGRATION-01` connects verified U02 fixtures to the pinned
   quantitative worker and the manual M1 TEST_ONLY path. Four cells completed with eight
   variants. Qualification remains UNKNOWN and real scientific trials remain zero.

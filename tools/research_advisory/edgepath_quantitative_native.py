@@ -25,6 +25,11 @@ def choice(verified, symbol, clock):
     return trial["id"], center
 
 
+def fixture_search_id(verified, candidate):
+    """Bind the exact selection in the native contract before custody is issued."""
+    return "TEST-ONLY-U03-" + digest([verified.report["content_sha256"], candidate])
+
+
 def source_hashes(verified, symbol, clock):
     bars, events = verified.sources[symbol, clock]
     common = dict(classification="TEST_ONLY", instrument=symbol, epoch_id=f"TEST-EPOCH-{symbol}")
@@ -73,6 +78,7 @@ def binding(verified, request, handoff, native):
             p.status == "ACCEPTED_FOR_SCIENTIFIC_EXECUTION" and p.params.get("center_lookback_bars") == center
             and p.params.get("trend_lookback_bars") == 100 for p in handoff.proposal_records), "PROPOSAL")
     require({p.params.get("vol_lookback_bars") for p in handoff.proposal_records} == {30, 50}, "VARIANTS")
+    require(contract.search_id == fixture_search_id(verified, candidate), "SELECTION_BINDING")
     require(native.search_id == contract.search_id and native.campaign_id == contract.campaign_id
             and native.strategy_spec_hash == contract.strategy_spec_hash
             and native.envelope_sha256 == contract.envelope_content_sha256, "CUSTODY_BINDING")
@@ -94,11 +100,20 @@ def consume(*, request, inputs, runtime, output, handoff, custody, repo, created
 
 
 def feedback_for(verified, candidate, contract, handoff, reader, result):
+    require(result["schema_version"] == "research_factory_report_v1" and result["noncanonical"] is True
+            and all(result[k] is False for k in ("factory_enabled", "candidate_authority", "runtime_authority",
+                                                 "capital_authority", "canonical_authority")), "AUTHORITY")
     feedback = dict(schema="cpw_u03_native_feedback_v1", candidate=candidate,
                     review=verified.report["content_sha256"], contract=contract.contract_hash,
                     handoff=handoff.content_sha256, disposition=result["disposition"],
                     runner_calls=result["runner_calls"], real_scientific_trials=0, qualification="UNKNOWN")
-    if result["runner_calls"]:
+    if result["runner_calls"] == 0:
+        require(result["disposition"] == "research_blocked", "DISPOSITION")
+        feedback["reasons"] = result["withholding_reasons"]
+    else:
+        require(result["runner_calls"] == 1 and result["real_scientific_trials"] == 0
+                and result["disposition"] == ("research_failed" if result["fixture_observation"]["aborted"]
+                                              else "research_insufficient_evidence"), "DISPOSITION")
         observation = result["fixture_observation"]
         count = verify_m1_fixture_population(reader, contract, result["prepared"], observation)
         require(count == 2 and observation["real_scientific_trials"] == 0, "DENOMINATOR")
@@ -161,9 +176,6 @@ def _verify_feedback(verified, request, *, handoff, reader, result, expected):
     require(result["runner_calls"] == 1, "NO_NATIVE_POPULATION")
     native = reader.verify_commit(result["fixture_observation"]["custody_receipt"])
     contract, candidate = binding(verified, request, handoff, native)
-    require(result["real_scientific_trials"] == 0 and result["noncanonical"] is True
-            and result["disposition"] == ("research_failed" if result["fixture_observation"]["aborted"]
-                                          else "research_insufficient_evidence"), "DISPOSITION")
     # Consumption advances the lineage. The durable observation binds execution,
     # which binds the prepared mapping and its original pre-dispatch handoff.
     require(result["prepared"]["handoff_sha256"] == handoff.content_sha256 and

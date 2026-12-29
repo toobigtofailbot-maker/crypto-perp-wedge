@@ -275,9 +275,12 @@ def review(request, inputs, runtime):
                 decision = outcome["decision"]
                 reason = ("REDUNDANT" if n and decision["redundant"] else
                           "SELECTED" if n == decision["selected"] else "NOT_SELECTED")
-            folds = {fold: sum(r["fold"] == fold for r in rows) for fold in ("train", "valid", "infer")}
+            attempted = bool(outcome and not rows[0].get("blocked"))
+            disposition = (outcome.get("failure", "COMPUTED") if attempted else "BLOCKED")
+            folds = {fold: dict(rows=sum(r["fold"] == fold for r in rows), attempted=attempted,
+                                state=disposition) for fold in ("train", "valid", "infer")}
             trials.append(dict(id=digest(candidate), candidate=candidate, state=reason, center=(50,100)[n],
-                               folds=folds, attempted=bool(outcome and not rows[0].get("blocked")),
+                               folds=folds, attempted=attempted,
                                native_state="PENDING_FIXTURE" if reason == "SELECTED" else "BLOCKED"))
     report = dict(schema="cpw_u03_quantitative_review_v1", request=digest(request), rows=ledger,
                   outcomes=outcomes, trials=trials, counts=dict(cells=len(ledger), candidates=len(trials),

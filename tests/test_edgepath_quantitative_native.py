@@ -51,6 +51,7 @@ def test_native(authority_db, tmp_path, monkeypatch, symbol, clock, panel):
     repo, store, reader, contract, handoff, grant, envelope, _, attestation = fixture._open_cell(
         authority_db, tmp_path, monkeypatch, symbol, clock, fixture_rows=verified.sources[symbol,clock],
         fixture_window=dict(start_ms=START,end_ms=END), fixture_center=center,
+        fixture_search_id=native.fixture_search_id(verified, candidate),
         protected_start=END + 10*86_400_000)
     with reader.authorize(attestation=attestation, request=grant, envelope=envelope,
                           contract=contract, repo_sha=contract.repo_sha) as custody:
@@ -88,6 +89,15 @@ def test_native(authority_db, tmp_path, monkeypatch, symbol, clock, panel):
                     trial["state"] = "SELECTED" if trial["center"] != center else "NOT_SELECTED"
             with pytest.raises(Rejected, match="DOMAIN"):
                 native.binding(alternate, request, handoff, grant)
+            for field in ("report", "candidate"):
+                other = deepcopy(verified)
+                if field == "report":
+                    other.report["content_sha256"] = "0" * 64
+                else:
+                    selected = next(t for t in other.report["trials"] if t["id"] == candidate)
+                    selected["id"] = "0" * 64
+                with pytest.raises(Rejected, match="SELECTION_BINDING"):
+                    native.binding(other, request, handoff, grant)
             with pytest.raises(Rejected, match="CELL"):
                 native.binding(verified, request, handoff, grant.model_copy(update={"instrument":"ETHUSDT"}))
             with monkeypatch.context() as patch:
@@ -107,6 +117,13 @@ def test_native(authority_db, tmp_path, monkeypatch, symbol, clock, panel):
                                       handoff=handoff, reader=reader, result=result, expected=feedback) == feedback
         print("U03", encoded(feedback).decode())
         proof = dict(handoff=handoff, reader=reader, result=result, expected=feedback)
+        if (symbol, clock) == ("BTCUSDT", "15m"):
+            replacement = deepcopy(verified)
+            replacement.report["content_sha256"] = "1" * 64
+            with pytest.raises(Rejected, match="SELECTION_BINDING"):
+                native._verify_feedback(replacement, request, **proof)
+            with pytest.raises(Rejected, match="AUTHORITY"):
+                native._verify_feedback(verified, request, **dict(proof, result=dict(result, runtime_authority=True)))
         results.append(proof)
         from tools.hermes.a1_shadow.contracts import digest
         forged = deepcopy(feedback)

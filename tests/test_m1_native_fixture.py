@@ -84,9 +84,11 @@ def _objects(repo, symbol, clock, *, historical=False, fixture_rows=None):
 def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
                protected_start=END + 10 * 86_400_000, historical=False,
                native_parent=None, source_transform=None, fixture_rows=None, fixture_window=None,
-               fixture_center=None):
-    if historical and any(v is not None for v in (fixture_rows, fixture_window, fixture_center)):
+               fixture_center=None, fixture_search_id=None):
+    if historical and any(v is not None for v in (fixture_rows, fixture_window, fixture_center, fixture_search_id)):
         raise ValueError("TEST_ONLY injection")
+    if fixture_search_id is not None and (fixture_center is None or not fixture_search_id.startswith("TEST-ONLY-U03-")):
+        raise ValueError("unsupported fixture search")
     repo, intent, envelope, request = fixture_inputs(tmp_path)
     _metadata(repo, symbol, clock)
     spec_path, vm_path, sweep_path = SPEC, VM, SWEEP
@@ -207,7 +209,7 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
     prefix = "FIXTURE-HISTORICAL" if historical else "TEST-ONLY" + suffix
     if fixture_center is not None:
         payload.update(max_proposals=2, max_scientific_trials=2, recovery_limit=0, seed=17)
-    payload.update(campaign_id=f"{prefix}-CAMPAIGN", search_id=f"{prefix}-SEARCH",
+    payload.update(campaign_id=f"{prefix}-CAMPAIGN", search_id=fixture_search_id or f"{prefix}-SEARCH",
                    intent_sha256=intent.content_sha256, strategy_spec_id=spec_id,
                    strategy_spec_evidence=binding(spec_path), data_identity=source.identity,
                    data_version=version, data_evidence=binding(CELL_PATH), instrument=symbol,

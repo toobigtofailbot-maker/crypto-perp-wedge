@@ -3,6 +3,10 @@ from dataclasses import dataclass
 import time
 import os
 import stat
+from pathlib import Path
+from hashlib import sha256
+from copy import deepcopy
+from uuid import UUID
 
 from tools.data_ingestion.edgepath_observation_contract import new_output, safe_path
 from tools.hermes.a1_shadow.contracts import digest, require, write_json
@@ -15,11 +19,18 @@ from tools.research_advisory import edgepath_quantitative_native as native
 class Round:
     cohort: reader.Cohort
     proofs: tuple
+    attempts: tuple
+    comparison: dict | None
 
 
 def freeze(cohort, source_hash, previous):
     """Pin exact original inputs and the permitted policy before running the worker."""
-    return reader.seal(dict(schema="cpw_u04_manifest_v1", mode="TEST_ONLY", policy=reader.POLICY,
+    files = [Path(__file__), Path(reader.__file__), Path(reader.graph.__file__),
+             Path(reader.__file__).with_name("edgepath_lab_inspect.lock.json")]
+    code = {p.name: sha256(p.read_bytes()).hexdigest() for p in files}
+    run_id = digest([cohort.request["inputs"], source_hash, code])
+    return reader.seal(dict(schema="cpw_u04_manifest_v1", mode="TEST_ONLY", policy=deepcopy(reader.POLICY),
+                            run_id=run_id, code=code, skill_version="U04-ICM-v1",
                             roles=reader.graph.profile_identity(cohort.seat), inputs=digest(cohort.request),
                             cutoff=cohort.request["end_ms"] + 4000, source=source_hash,
                             previous=previous["content_sha256"] if previous else None,
@@ -33,6 +44,8 @@ def validate(manifest, cohort, source_hash, previous):
     if previous:
         require(cohort.request["start_ms"] > previous["cutoff"], "COHORT_OVERLAP")
     reader.source_broker(cohort.source, source_hash, manifest["cutoff"])
+    require(cohort.runtime == cohort.seat / "runtime" and cohort.output.name == "review.json"
+            and cohort.source == cohort.output.parent / "literature.json", "COHORT_PATH")
 
 
 def check_time(deadline):
@@ -53,13 +66,18 @@ def check_space(root):
     return used
 
 
-def run(*, root, first, manifest, second, dispatch, human_invocation=False):
+def run(*, root, first, manifest, second, lease, human_invocation=False):
     """The fixture harness supplies a fresh lease per admitted task and nothing else."""
     require(human_invocation is True, "DEFAULT_OFF")
     root = safe_path(root)
     require(reader.a1.lookup(root) is not None and root.is_dir(), "LAB_ROOT")
     deadline = time.monotonic() + reader.POLICY["limits"]["seconds"]
     validate(manifest, first, manifest["source"], None)
+    require(first.output.parent == root / "one", "COHORT_PATH")
+    require(not (root / "started.json").exists(), "OUTPUT_EXISTS")
+    # The claim lives outside the run directory, so selecting another output path
+    # cannot retry the same frozen inputs after an ambiguous dispatch.
+    write_json(new_output(first.seat / ("claim-" + manifest["run_id"] + ".json")), manifest)
     write_json(new_output(root / "started.json"), manifest)
     rounds, records = [], []
     cohort = first
@@ -73,6 +91,7 @@ def run(*, root, first, manifest, second, dispatch, human_invocation=False):
                 previous = reader.retrieve(root / "memory1.json", previous, cohort.request["end_ms"] + 4000)
                 manifest = freeze(cohort, source_hash, previous)
                 validate(manifest, cohort, source_hash, previous)
+                require(cohort.output.parent == root / "two" and cohort.seat == first.seat, "COHORT_PATH")
                 write_json(new_output(root / "manifest2.json"), manifest)
             verified = quantitative.review(cohort.request, cohort.inputs, cohort.runtime)
             check_time(deadline)
@@ -84,29 +103,37 @@ def run(*, root, first, manifest, second, dispatch, human_invocation=False):
                 require(baseline["submitted"][0]["cell"] != proposal["submitted"][0]["cell"],
                         "NO_DECISION_CHANGE")
                 write_json(new_output(root / "baseline.json"), baseline)
-            proofs = []
+            proofs, attempts = [], []
             for task in proposal["submitted"]:
                 check_time(deadline)
                 check_space(root)
                 cell = task["cell"]
                 candidate, center = native.choice(verified, *cell)
                 require(candidate == task["candidate"], "CANDIDATE")
-                proof, flow_id = dispatch(cohort, verified, cell, center)
+                from tools.prefect_integration.edgepath_quantitative_consumer import run_fixture
+                with lease(cohort, verified, tuple(cell), center) as grant:
+                    feedback, result, flow_id = run_fixture(**cohort.original(), **grant, human_invocation=True)
+                    proof = dict(handoff=grant["handoff"], reader=grant["custody"]._gate,
+                                 result=result, expected=feedback)
                 check_time(deadline)
                 require(proof["expected"]["candidate"] == candidate, "DISPATCH_BINDING")
+                attempt = dict(flow_id=str(UUID(str(flow_id))), feedback=proof["expected"])
                 write_json(new_output(root / f"attempt{index}-{cell[0]}-{cell[1]}.json"),
-                           dict(flow_id=str(flow_id), feedback=proof["expected"]))
+                           attempt)
+                attempts.append(attempt)
                 native.verify_feedback(**cohort.original(), **proof)
+                check_time(deadline)
                 proofs.append(proof)
-            batch, record = reader.evaluate(cohort, proposal, proofs, previous)
+            batch, record = reader.evaluate(cohort, proposal, proofs, previous, attempts=attempts)
             check_time(deadline)
             write_json(new_output(root / f"aggregate{index}.json"), batch)
             write_json(new_output(root / f"memory{index}.json"), record)
+            comparison = None
             if index == 1:
-                comparison = reader.benchmark(cohort, proposal, record)
+                comparison = reader.benchmark(cohort, proposal, record, proofs, verified)
                 check_time(deadline)
                 write_json(new_output(root / "benchmark.json"), comparison)
-            rounds.append(Round(cohort, tuple(proofs)))
+            rounds.append(Round(cohort, tuple(proofs), tuple(attempts), comparison))
             records.append(record)
         queue = reader.observe(records, records[-1]["cutoff"])
         check_time(deadline)
@@ -122,13 +149,26 @@ def run(*, root, first, manifest, second, dispatch, human_invocation=False):
 def read(*, root, rounds, expected, cutoff):
     """Reconcile original inputs and durable observations, never acquire a new lease."""
     root = safe_path(root)
+    require(reader.a1.lookup(root) is not None and root.is_dir(), "LAB_ROOT")
+    deadline = time.monotonic() + reader.POLICY["limits"]["read_seconds"]
+    check_space(root)
     require(len(rounds) == 2 and not (root / "hold.json").exists(), "INCOMPLETE_RUN")
     records = []
     for index, item in enumerate(rounds, 1):
         cohort = item.cohort
+        check_time(deadline)
+        require(cohort.output.parent == root / ("one" if index == 1 else "two"), "COHORT_PATH")
         manifest = reader.local(root / ("started.json" if index == 1 else "manifest2.json"))
         previous = records[-1] if records else None
         validate(manifest, cohort, manifest["source"], previous)
+        if index == 1:
+            require(reader.local(cohort.seat / ("claim-" + manifest["run_id"] + ".json")) == manifest,
+                    "CLAIM_MISMATCH")
+            require(reader.local(root / "benchmark.json") == item.comparison, "BENCHMARK_MISMATCH")
+        for attempt in item.attempts:
+            source = attempt["feedback"]["source"]
+            key = source["instrument"] + "-" + source["timeframe"]
+            require(reader.local(root / f"attempt{index}-{key}.json") == attempt, "ATTEMPT_MISMATCH")
         verified = quantitative.load_verified(**cohort.original())
         proposal = reader.plan(cohort, verified, manifest["source"], previous)
         require(proposal == reader.local(root / f"request{index}.json"), "REQUEST_MISMATCH")
@@ -136,10 +176,12 @@ def read(*, root, rounds, expected, cutoff):
             reader.retrieve(root / "memory1.json", previous, proposal["cutoff"])
             require(reader.plan(cohort, verified, manifest["source"], previous, baseline=True)
                     == reader.local(root / "baseline.json"), "BASELINE_MISMATCH")
-        _, record = reader.evaluate(cohort, proposal, item.proofs, previous,
+        check_time(deadline)
+        _, record = reader.evaluate(cohort, proposal, item.proofs, previous, attempts=item.attempts,
                                     expected=reader.local(root / f"aggregate{index}.json"))
         require(record == reader.local(root / f"memory{index}.json"), "MEMORY_MISMATCH")
         records.append(record)
     queue = reader.observe(records, cutoff)
+    check_time(deadline)
     require(queue == expected == reader.local(root / "queue.json"), "QUEUE_MISMATCH")
     return queue

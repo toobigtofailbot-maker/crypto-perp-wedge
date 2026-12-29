@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from tools.research_advisory.edgepath_quantitative_worker import tree
 
 from tools.data_ingestion.edgepath_observation_contract import read_plain, safe_path
 from tools.hermes.a1_shadow import snapshots
@@ -20,9 +21,40 @@ IMAGE = "sha256:40a8d5124e80af909f3586cf69703f637142390749f7ac9548ba68d47cd97541
 FIXTURE = "LABELED_SYNTHETIC"
 NODES = {"Market Analyst", "Bull Researcher", "Bear Researcher", "Research Manager", "Portfolio Manager",
          "Trader", "Aggressive Analyst", "Neutral Analyst", "Conservative Analyst"}
+PINS = {
+    "worker": "1c00877fd411af4ea1d3a54a5d007aa614c0bbf93891980e7392c3693c13cc52",
+    "inspect": "627b46a906b2d0b10bd2585b3346d9468a08781706debf1ea4b95cd34fe96e7f",
+    "source": "8e148073ae1822566df6d819b7bb34ba848cefae6e2f57347a2f7cf0a09861a9",
+    "python": "5f7b89a612c9b8af1d6456cdfcd1dbe5ca630849e79aebced9bee9a6694952ec",
+}
+
+
+def pinned_child(seat, name):
+    """Use the running fixture interpreter and approved external trees only."""
+    require(seat == Path(sys.prefix).parent and name in ("worker", "inspect"), "LOCAL_SEAT")
+    exe = safe_path(sys._base_executable)
+    require(hashlib.sha256(read_plain(exe, 512_000)).hexdigest() == PINS["python"], "INTERPRETER_PIN")
+    site = safe_path(seat / name / "Lib/site-packages")
+    require(a1.lookup(site) is not None, "SITE_MISSING")
+    folders = {name: site}
+    if name == "worker":
+        source = safe_path(seat / "TradingAgents")
+        require(a1.lookup(source) is not None, "GRAPH_SOURCE")
+        folders["source"] = source / "tradingagents"
+    fingerprints = {}
+    for key, folder in folders.items():
+        require(not folder.lstat().st_file_attributes & 0x400, "LINKED_RUNTIME")
+        # Ignore unused bytecode and force imports to an absent cache prefix.
+        files = {k:v for k,v in tree(folder).items() if "__pycache__/" not in k}
+        fingerprints[key] = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    require(all(PINS[k] == v for k,v in fingerprints.items()), "DISTRIBUTION_PIN")
+    cache = seat / "unused-bytecode"
+    require(not os.path.lexists(cache), "CACHE_PRESENT")
+    return [str(exe), "-I", "-S", "-B", "-X", f"pycache_prefix={cache}"], site
 
 
 def profile_identity(seat):
+    require(seat == Path(sys.prefix).parent, "LOCAL_SEAT")
     proof = a1.read_json(safe_path(seat / "profile-proof/profiles.native.json"))
     require(proof["image_id"] == IMAGE and proof["hermes_sha"] == HERMES_SHA and
             proof["network"] == "none" and proof["model_calls"] == 0 and not proof["credential_files"]
@@ -45,6 +77,9 @@ def profile_identity(seat):
 def graph_child(source, snapshot_path, target):
     """Run the original graph. The only model client is a bounded, labeled fixture."""
     import socket
+    def deny(*args, **kwargs):
+        raise PermissionError("OFFLINE_ONLY")
+    socket.socket.connect = socket.socket.connect_ex = socket.getaddrinfo = deny
     from unittest.mock import patch
 
     from langchain_core.language_models.chat_models import BaseChatModel
@@ -87,12 +122,7 @@ def graph_child(source, snapshot_path, target):
         def get_llm(self):
             return FixtureModel(callbacks=[callback])
 
-    def deny(*args, **kwargs):
-        raise PermissionError("OFFLINE_ONLY")
-
-    with patch.object(module, "create_tier_client", lambda *args, **kwargs: Client()), \
-         patch.object(socket.socket, "connect", deny), patch.object(socket.socket, "connect_ex", deny), \
-         patch.object(socket, "getaddrinfo", deny):
+    with patch.object(module, "create_tier_client", lambda *args, **kwargs: Client()):
         state, rating, calls, _ = native_graph(snapshot, source, target.parent / "native", "FIXTURE", callback)
     nodes = sorted({row["node"] for row in traces if row["event"] == "node"})
     require(NODES <= set(nodes) and rating == "Hold" and calls and budget.calls == len(budget.usage),
@@ -106,18 +136,16 @@ def graph_child(source, snapshot_path, target):
 
 def graph(seat, snapshot, output):
     source = safe_path(seat / "TradingAgents")
-    exe = safe_path(seat / "worker/Scripts/python.exe")
-    require(a1.lookup(source) is not None and source.is_dir(), "GRAPH_SOURCE")
-    a1.require_plain(a1.lookup(exe), "WORKER_PATH")
+    command, site = pinned_child(seat, "worker")
     home = output.parent
     env = {key: os.environ[key] for key in ("SystemRoot", "PATH", "WINDIR", "ComSpec") if key in os.environ}
     env.update(USERPROFILE=str(home), HOME=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                TEMP=str(home), TMP=str(home), LANGSMITH_TRACING="false", LANGCHAIN_TRACING_V2="false")
     repo = Path(__file__).resolve().parents[3]
-    entry = ("import sys;sys.path[:0]=sys.argv[1:3];"
+    entry = ("import sys;sys.path[:0]=sys.argv[1:4];"
              "from tools.hermes.a1_shadow.edgepath_lab_graph import graph_child;"
-             "from pathlib import Path;graph_child(*map(Path,sys.argv[2:]))")
-    result = subprocess.run([str(exe), "-I", "-B", "-c", entry, str(repo), str(source), str(snapshot), str(output)],
+             "from pathlib import Path;graph_child(*map(Path,sys.argv[3:]))")
+    result = subprocess.run([*command, "-c", entry, str(repo), str(site), str(source), str(snapshot), str(output)],
                             cwd=home, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
     require(result.returncode == 0, "GRAPH_FAILED")
     return a1.read_json(output)
@@ -141,7 +169,9 @@ def packet(snapshot, proof, profiles_by_role, repo_sha, latency):
     reports, receipts = {}, {}
     for role, material, evidence in zip(ROLES, inputs, ("klines", "funding", "exchange_info"), strict=True):
         # Controlled research decisions preserve the graph's HOLD and its uncertainty.
-        reports[role] = dict(action="RESEARCH", rationale=f"{role} fixture evidence gap",
+        veto = role == "research-critic" and (not snapshot["funding"] or
+                                              "VETO" in state["investment_debate_state"]["bear_history"])
+        reports[role] = dict(action="HOLD" if veto else "RESEARCH", rationale=f"{role} fixture evidence gap",
                              dissent=["Portfolio HOLD", "No scientific evidence"], unknowns=["edge"],
                              evidence_refs=[digest(snapshot), snapshot["sources"][evidence]["raw_sha256"]],
                              novelty="UNKNOWN",

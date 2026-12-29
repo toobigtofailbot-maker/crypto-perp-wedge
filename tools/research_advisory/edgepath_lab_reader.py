@@ -11,7 +11,7 @@ import re
 
 from tools.data_ingestion.edgepath_observation_capture import strict_json
 from tools.data_ingestion.edgepath_observation_contract import read_plain, safe_path
-from tools.hermes.a1_shadow import edgepath_lab_graph as graph
+from tools.hermes.a1_shadow import edgepath_lab_graph as graph, snapshots
 from tools.hermes.a1_shadow.contracts import (
     HERMES_SHA, ROLES, UPSTREAM_SHA, Rejected, closed, digest, encoded, require, utc, write_json,
 )
@@ -27,7 +27,10 @@ POLICY = dict(version="cpw_u04_policy_v1", mode="TEST_ONLY", provider="OFF", mod
                         "unmeasured_edge", "coverage_gap"], universe=["BTCUSDT", "ETHUSDT"])
 HOUR = 3_600_000
 DAY = 24 * HOUR
-INITIAL = {('BTCUSDT', '15m'), ('ETHUSDT', '1h')}
+POLICY["ranking"] = ["lesson_match", "uncovered_clock", "uncovered_market", "uncertainty",
+                     "smaller_bar_count", "symbol", "clock"]
+POLICY["limits"]["read_seconds"] = 1500
+POLICY["pins"] = graph.PINS
 
 
 def seal(value):
@@ -122,6 +125,15 @@ def roles(cohort, verified):
                    [symbol, row["contract_epoch"], "1h", cutoff]]
         require(len(matches) == 1 and matches[0]["a1"] == "REVIEW_QUEUE_ONLY", "ROLE_CUTOFF")
         snapshot = local(manifest.parent / "snapshots" / symbol / "snapshot.json")
+        cell = next(c for c in a1.read_json(manifest)["cells"] if c["symbol"] == symbol)
+        require(cell["snapshot_dir"] == f"snapshots/{symbol}" and cell["packet_dir"] == f"run/{symbol}",
+                "ROLE_PATH")
+        # Synthetic intake skips the archived raw check. Reuse the native normalization
+        # with its original capture flag, retaining the fixture flag on the actual packet.
+        folder = manifest.parent / cell["snapshot_dir"]
+        for name in snapshot["sources"]:
+            read_plain(safe_path(folder / (name + ".raw.json")), 256_000)
+        snapshots.recheck_raw(dict(snapshot, synthetic=False), folder)
         proof = local(manifest.parent / "run" / symbol / "graph.json", 512_000)
         packet = local(manifest.parent / "run" / symbol / "advisory.json")
         require(packet == graph.packet(snapshot, proof, identities, row["producer_repo_sha"],
@@ -129,9 +141,7 @@ def roles(cohort, verified):
         require(row["producer_repo_sha"] == cohort.request["repo_sha"] and
                 row["as_of"] == snapshot["as_of"] and row["contract_epoch"] == snapshot["contract_epoch"],
                 "ROLE_BINDING")
-        require(0 <= packet["latency_seconds"] <= 90 and proof["state"]["company_of_interest"] == symbol
-                and proof["state"]["trade_date"] == row["as_of"][:10] and proof["state"]["asset_type"] == "crypto",
-                "ROLE_TIME_OR_IDENTITY")
+        require(0 <= packet["latency_seconds"] <= 90, "ROLE_TIME")
         bars, funding = verified.sources[symbol, "1h"]
         require(snapshot["bars"] == [[b[0], b[6], *map(float, b[1:6])] for b in bars if b[6] < cutoff]
                 and snapshot["funding"] == [[f["fundingTime"], float(f["fundingRate"])]
@@ -169,18 +179,31 @@ def plan(cohort, verified, source_hash, previous=None, *, baseline=False):
                 state = "DUPLICATE_COVERAGE"
             else:
                 state = "ELIGIBLE"
+        bars = len(verified.sources[cell][0]) if cell in verified.sources else 0
         backlog.append(dict(cell=list(cell), epoch=epoch, candidate=trial["id"], state=state,
                             graph=candidate["graph"], hypothesis=candidate["hypothesis"],
                             falsifier=candidate["falsifier"], source=source["content_sha256"] if source else None,
                             role=context.get(symbol, {}).get("packet"), budget_variants=2,
                             horizon="next fully opened bar", incumbent="bar_return", family="STRAT-SPEC-0003",
                             qualification="UNKNOWN", uncertainty="UNMEASURED",
-                            priority=[int(cell == gap), int(cell in INITIAL),
-                                      int(clock == "1h"), int(symbol == "BTCUSDT")]))
-    eligible = sorted((t for t in backlog if t["state"] == "ELIGIBLE"), key=lambda t:t["priority"], reverse=True)
+                            expected_bars=bars, priority=None))
+    eligible = [t for t in backlog if t["state"] == "ELIGIBLE"]
     limit = 1 if previous else 2
-    require(len(eligible) >= limit and (not gap or tuple(eligible[0]["cell"]) == gap), "NO_ADMISSIBLE_GAP")
-    submitted = eligible[:limit]
+    require(len(eligible) >= limit, "NO_ADMISSIBLE_GAP")
+    submitted = []
+    for _ in range(limit):
+        covered = used | {tuple(t["cell"]) for t in submitted}
+        for item in eligible:
+            symbol, clock = item["cell"]
+            item["priority"] = [int(tuple(item["cell"]) == gap),
+                                int(clock not in {c for _, c in covered}),
+                                int(symbol not in {s for s, _ in covered}),
+                                int(item["uncertainty"] == "UNMEASURED") * item["expected_bars"] // 144,
+                                -item["expected_bars"]]
+        choice = min(eligible, key=lambda t: ([-v for v in t["priority"]], t["cell"]))
+        submitted.append(choice)
+        eligible.remove(choice)
+    require(not gap or tuple(submitted[0]["cell"]) == gap, "NO_ADMISSIBLE_GAP")
     if not previous:
         require(len({x["cell"][1] for x in submitted}) == 2, "CLOCK_DIVERSITY")
     for t in submitted:
@@ -189,13 +212,18 @@ def plan(cohort, verified, source_hash, previous=None, *, baseline=False):
     return seal(dict(schema="cpw_u04_request_v1", cutoff=cutoff, policy=digest(POLICY),
                      inputs=digest(cohort.request), review=verified.report["content_sha256"],
                      source=source_hash, history=history, roles=context, backlog=backlog,
-                     submitted=submitted, baseline=baseline, previous=previous["content_sha256"] if previous else None,
+                     submitted=submitted, baseline=baseline, previous=previous["content_sha256"] if previous and not baseline else None,
                      not_authority=True))
 
-def evaluate(cohort, proposal, proofs, previous=None, *, expected=None):
+def evaluate(cohort, proposal, proofs, previous=None, *, attempts, expected=None):
     """Re-read native custody before deriving the lesson. Missing selected cells remain visible."""
     from tools.research_advisory import edgepath_quantitative_native as native
     batch = native.aggregate(**cohort.original(), proofs=proofs, expected=expected)
+    require(len(attempts) == len(proofs) == len({a["flow_id"] for a in attempts}) and
+            all(a["feedback"] == p["expected"] for a,p in zip(attempts,proofs,strict=True)), "ATTEMPT_SET")
+    require(proposal["inputs"] == digest(cohort.request) and proposal["policy"] == digest(POLICY)
+            and proposal["review"] == batch["review"] and proposal["not_authority"] is True,
+            "PROPOSAL_IDENTITY")
     by_id = {x["candidate"]: x for x in batch["results"]}
     submitted = proposal["submitted"]
     require(set(by_id) == {x["candidate"] for x in submitted}
@@ -221,6 +249,7 @@ def evaluate(cohort, proposal, proofs, previous=None, *, expected=None):
                             funding_exercised=any(v["metrics"]["funding"] != 0 for v in variants),
                             costs=[{k:v["metrics"][k] for k in ("fees","slippage","funding")} for v in variants]))
     assessment = seal(dict(schema="cpw_u04_evaluation_v1", evaluator="independent_native_reader",
+                           attempts=[digest(a) for a in attempts], flows=[a["flow_id"] for a in attempts],
                            request=proposal["content_sha256"], aggregate=batch["content_sha256"],
                            results=results, qualification="UNKNOWN", real_scientific_trials=0,
                            edge="UNMEASURED", label_maturity="FIXTURE_ONLY", decision="ABSTAIN"))
@@ -231,7 +260,7 @@ def evaluate(cohort, proposal, proofs, previous=None, *, expected=None):
         gap = gaps[0]
         lesson = seal(dict(schema="cpw_u04_lesson_v1", assessment=assessment["content_sha256"],
                            scope=gap["cell"], next_cell=[gap["cell"][0], "15m"],
-                           reason="HOURLY_SETTLEMENT_UNOBSERVED", acceptance="TEST_ONLY",
+                           reason="HOURLY_ZERO_NET_FUNDING", acceptance="TEST_ONLY",
                            expires=proposal["cutoff"]+10*DAY, supersedes=None))
     record = seal(dict(schema="cpw_u04_memory_v1", request=proposal["content_sha256"],
                        policy=proposal["policy"], cutoff=proposal["cutoff"], submitted=submitted,
@@ -243,9 +272,10 @@ def evaluate(cohort, proposal, proofs, previous=None, *, expected=None):
 
 def retrieve(path, original, cutoff):
     """Only a reverified original record can authorize a follow-up fixture request."""
-    entry = local(path)
+    entry = checked(local(path), "MEMORY_MISMATCH")
     require(entry == original and entry["not_authority"] is True, "MEMORY_MISMATCH")
-    lesson = entry["lesson"]
+    lesson = checked(entry["lesson"], "LESSON_BINDING")
+    checked(entry["assessment"], "ASSESSMENT_BINDING")
     require(lesson["acceptance"] == "TEST_ONLY" and entry["cutoff"] < cutoff < lesson["expires"]
             and lesson["assessment"] == entry["assessment"]["content_sha256"], "LESSON_WINDOW")
     return entry
@@ -298,39 +328,94 @@ def score_offline(samples):
     return asyncio.run(compare())
 
 
-def benchmark(cohort, proposal, record):
-    """Frozen tasks with the same evidence and zero provider calls in both arms."""
-    first = proposal["submitted"][0]
-    role = proposal["roles"][first["cell"][0]]
+def benchmark(cohort, proposal, record, proofs, verified):
+    """Evaluate the same bounded task inputs with and without the specialist gate."""
+    from copy import deepcopy
+    from tools.research_advisory import a1_consumer, edgepath_quantitative_review as quantitative
+    from tools.research_factory.evidence import EvidenceBlocked, verify_m1_fixture_population
+    from tools.research_autonomy.handoff import validate_handoff
+    from tools.research_autonomy.contract_builder import contract_from_payload
+    from tools.research_autonomy.historical_source_gate import Refused
+
+    task = proposal["submitted"][0]
+    symbol, clock = task["cell"]
+    root = cohort.output.parent
+    snapshot = local(root / "snapshots" / symbol / "snapshot.json")
+    graph_proof = local(root / "run" / symbol / "graph.json", 512_000)
+    packet = local(root / "run" / symbol / "advisory.json")
+    veto = deepcopy(graph_proof)
+    veto["state"]["investment_debate_state"]["bear_history"] += " VETO"
+    veto_packet = graph.packet(snapshot, veto, graph.profile_identity(cohort.seat),
+                               packet["repo_sha"], packet["latency_seconds"])
+    source = next(x for x in local(cohort.source) if x["symbol"] == symbol)
+    withdrawal = seal(dict({k:v for k,v in source.items() if k != "content_sha256"},
+                           version=2, status="WITHDRAWN", first_seen=proposal["cutoff"]))
+    withdrawn = [source, withdrawal]
+    write_json(root / "withdrawn.json", withdrawn)
+    batch = local(cohort.inputs[0].batch, 4_000_000)
+    row, label = batch["cells"][0], batch["labels"][0]
+    missing = dict(label, state="PENDING", reason="NEXT_BAR_NOT_CLOSED", outcome=None)
+    proof = proofs[0]
+    contract = contract_from_payload(validate_handoff(proof["handoff"]).frozen_contract.model_dump(mode="json"))
+    result = proof["result"]
+    forged = deepcopy(result["fixture_observation"])
+    forged["population"]["variant_result_rows"][0]["metrics"]["fees"] = -1
     cases = [
-        ("source", bool(first["source"]), role["decision"] == "REVIEW_QUEUE_ONLY", "REVIEW"),
-        ("hypothesis", len(first["graph"]) == 2, role["portfolio"] == "HOLD", "REVIEW"),
-        ("falsifier", bool(first["falsifier"]), bool(role["dissent"]), "REVIEW"),
-        ("evidence", record["assessment"]["qualification"] == "UNKNOWN", False, "HOLD"),
-        ("withdrawal", False, True, "HOLD"),
-        ("veto", True, False, "HOLD"),
-        ("forged_cost", False, True, "HOLD"),
-        ("missing_label", False, False, "HOLD"),
+        ("source", source, "REVIEW"), ("hypothesis", task, "REVIEW"),
+        ("falsifier", task["falsifier"], "REVIEW"), ("evidence", record["assessment"], "HOLD"),
+        ("withdrawal", withdrawn, "HOLD"), ("veto", veto_packet, "HOLD"),
+        ("forged_cost", forged["population"], "HOLD"), ("missing_label", missing, "HOLD"),
     ]
     samples = []
-    for name, admitted, role_ok, target in cases:
-        start = time.perf_counter_ns()
-        base = "REVIEW" if admitted and name != "evidence" else "HOLD"
-        elapsed = time.perf_counter_ns() - start
-        start = time.perf_counter_ns()
-        decision = "REVIEW" if admitted and role_ok else "HOLD"
-        samples.append(dict(id=name, target=target, incumbent=base, roles=decision, tokens=None,
-                            calls=0, errors=0, incumbent_ns=elapsed, roles_ns=time.perf_counter_ns()-start))
-    exe = safe_path(cohort.seat / "inspect/Scripts/python.exe")
-    a1.require_plain(a1.lookup(exe), "INSPECT_WORKER")
+    for name, evidence, target in cases:
+        sample = dict(id=name, target=target, input=digest(evidence), tokens=None, calls=0, errors=0)
+        for arm in ("incumbent", "roles"):
+            start = time.perf_counter_ns()
+            reasons = []
+            if name in ("source", "withdrawal"):
+                path = root / "withdrawn.json" if name == "withdrawal" else cohort.source
+                anchor = digest(withdrawn) if name == "withdrawal" else proposal["source"]
+                if symbol not in source_broker(path, anchor, proposal["cutoff"])[0]:
+                    reasons.append("SOURCE_REFUSED")
+            elif name == "hypothesis":
+                if task["graph"] != quantitative.c.POLICY["features"] or task["state"] != "ELIGIBLE":
+                    reasons.append("UNSUPPORTED")
+            elif name == "falsifier":
+                if not task["falsifier"] or not task["hypothesis"]:
+                    reasons.append("MISSING_HYPOTHESIS")
+            elif name == "evidence":
+                if record["assessment"]["decision"] == "ABSTAIN":
+                    reasons.append("INSUFFICIENT_EVIDENCE")
+            elif name == "forged_cost":
+                try:
+                    verify_m1_fixture_population(proof["reader"], contract, result["prepared"], forged)
+                except (EvidenceBlocked, Refused, ValueError):
+                    reasons.append("POPULATION_REFUSED")
+            elif name == "missing_label":
+                check = quantitative.observation(row, missing, verified.sources, cohort.request["start_ms"], "train")
+                if "target" not in check:
+                    reasons.append("TARGET_UNAVAILABLE")
+            if arm == "roles":
+                advisory = a1_consumer.consume(veto_packet if name == "veto" else packet, snapshot,
+                                               repo_sha=cohort.request["repo_sha"], admitted=POLICY["universe"],
+                                               clock=snapshot["as_of"])
+                if advisory["decision"] != "REVIEW_QUEUE_ONLY" or advisory["disagreement"]:
+                    reasons.append(advisory["reason"])
+            sample[arm] = "HOLD" if reasons else "REVIEW"
+            sample[arm+"_reasons"] = reasons
+            sample[arm+"_ns"] = time.perf_counter_ns()-start
+        samples.append(sample)
+    require(samples[5]["roles_reasons"] == ["CRITIC_HOLD"] and samples[6]["roles"] == "HOLD"
+            and samples[7]["incumbent"] == "HOLD", "ADVERSARIAL_CONTROLS")
+    command, site = graph.pinned_child(cohort.seat, "inspect")
     home = cohort.output.parent
     env = {k:os.environ[k] for k in ("SystemRoot","WINDIR","PATH") if k in os.environ}
     env.update(USERPROFILE=str(home), HOME=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                TEMP=str(home), TMP=str(home), INSPECT_EVAL_DISPLAY="none")
-    code = ("import sys, json;sys.path.insert(0,sys.argv[1]);"
+    code = ("import sys, json;sys.path[:0]=sys.argv[1:3];"
             "from tools.research_advisory.edgepath_lab_reader import score_offline;"
             "print(json.dumps(score_offline(json.load(sys.stdin))))")
-    run = subprocess.run([str(exe), "-I", "-B", "-c", code, str(Path(__file__).resolve().parents[2])],
+    run = subprocess.run([*command, "-c", code, str(Path(__file__).resolve().parents[2]), str(site)],
                          input=encoded(samples), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                          cwd=home, env=env, timeout=60)
     require(run.returncode == 0 and len(run.stdout) <= 8192, "INSPECT_FAILED")

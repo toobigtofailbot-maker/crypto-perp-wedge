@@ -340,7 +340,18 @@ def score_offline(samples):
                 results.append(dict(task=sample["id"], arm=arm, value=result.value, correct=correct))
         return results
 
-    return asyncio.run(compare())
+    # Windows initializes the event loop with a private socket pair. Install the
+    # offline guard after that local initialization, before any solver runs.
+    import socket
+    from unittest.mock import patch
+
+    def deny(*args, **kwargs):
+        raise PermissionError("OFFLINE_ONLY")
+
+    with asyncio.Runner() as loop:
+        with patch.object(socket.socket, "connect", deny), patch.object(socket.socket, "connect_ex", deny), \
+                patch.object(socket, "getaddrinfo", deny):
+            return loop.run(compare())
 
 
 def benchmark(cohort, proposal, record, proofs, verified):
@@ -432,8 +443,7 @@ def benchmark(cohort, proposal, record, proofs, verified):
     env = {k:os.environ[k] for k in ("SystemRoot","WINDIR","PATH") if k in os.environ}
     env.update(USERPROFILE=str(home), HOME=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                TEMP=str(home), TMP=str(home), INSPECT_EVAL_DISPLAY="none")
-    code = ("import sys, json, socket;sys.path[:0]=sys.argv[1:3];"
-            "socket.socket.connect=socket.socket.connect_ex=socket.getaddrinfo=lambda *a,**k: (_ for _ in ()).throw(PermissionError());"
+    code = ("import sys, json;sys.path[:0]=sys.argv[1:3];"
             "from tools.research_advisory.edgepath_lab_reader import score_offline;"
             "print(json.dumps(score_offline(json.load(sys.stdin))))")
     run = subprocess.run([*command, "-c", code, str(Path(__file__).resolve().parents[2]), str(site)],

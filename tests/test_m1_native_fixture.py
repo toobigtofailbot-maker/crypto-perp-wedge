@@ -50,7 +50,7 @@ def _metadata(repo, symbol, clock):
         (repo / name).write_text(json.dumps(payload), encoding="utf-8")
 
 
-def _objects(repo, symbol, clock, *, historical=False):
+def _objects(repo, symbol, clock, *, historical=False, fixture_rows=None):
     folder = repo / (M1_REAL_ROOT + "sources/generated" if historical else M1_ROOT + "source")
     folder.mkdir(parents=True)
     common = {"classification": "TEST_ONLY", "instrument": symbol, "epoch_id": f"TEST-EPOCH-{symbol}"}
@@ -63,6 +63,10 @@ def _objects(repo, symbol, clock, *, historical=False):
                      closed, 10, ts + step - 1, 0, 0, 0, 0, 0])
     events = [{"symbol": symbol, "fundingTime": ts, "fundingRate": "0.0003"}
               for ts in range(START, END, FUNDING_STEP)]
+    if fixture_rows is not None:
+        if historical:
+            raise ValueError("TEST_ONLY injection")
+        bars, events = fixture_rows
     out = []
     for role, payload in (
         ("ohlcv_input", common | {"timeframe": clock, "rows": bars}),
@@ -79,7 +83,12 @@ def _objects(repo, symbol, clock, *, historical=False):
 
 def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
                protected_start=END + 10 * 86_400_000, historical=False,
-               native_parent=None, source_transform=None):
+               native_parent=None, source_transform=None, fixture_rows=None, fixture_window=None,
+               fixture_center=None, fixture_search_id=None):
+    if historical and any(v is not None for v in (fixture_rows, fixture_window, fixture_center, fixture_search_id)):
+        raise ValueError("TEST_ONLY injection")
+    if fixture_search_id is not None and (fixture_center is None or not fixture_search_id.startswith("TEST-ONLY-U03-")):
+        raise ValueError("unsupported fixture search")
     repo, intent, envelope, request = fixture_inputs(tmp_path)
     _metadata(repo, symbol, clock)
     spec_path, vm_path, sweep_path = SPEC, VM, SWEEP
@@ -105,10 +114,10 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
         (repo / vm_path).write_text(json.dumps(vm))
         (repo / sweep_path).write_text(json.dumps(sweep))
     (repo / ".gitignore").write_text("/.cpw/\n/scratch/\n", encoding="utf-8")
-    objects = _objects(repo, symbol, clock, historical=historical)
+    objects = _objects(repo, symbol, clock, historical=historical, fixture_rows=fixture_rows)
     version = M1_REAL_VERSION if historical else M1_VERSION
     source_class = M1_REAL_SOURCE_CLASS if historical else M1_SOURCE_CLASS
-    window = {"start_ms": START, "end_ms": END}
+    window = fixture_window or {"start_ms": START, "end_ms": END}
     source_fields = {
         "schema_version": M1_VERSION, "classification": "TEST_ONLY", "instrument": symbol,
         "timeframe": clock, "venue": "Binance USDT-M", "market_type": "perpetual",
@@ -159,8 +168,18 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
         domains = [dict(name=p["name"], kind="int", required=True, low=min(p["allowed_values"]),
                         high=max(p["allowed_values"]), step=p["allowed_values"][1] - p["allowed_values"][0], choices=[])
                    for p in parameters]
+    if fixture_center is not None:
+        if fixture_center not in (50, 100) or native_parent is not None:
+            raise ValueError("unsupported fixture domain")
+        domains[0].update(low=fixture_center, high=fixture_center)
+        domains[-1].update(low=100, high=100)
     env = envelope.model_dump(mode="json")
     env["repo_sha"] = head
+    suffix = f"-{symbol}-{clock}" if fixture_center is not None else ""
+    if suffix:
+        env["envelope_id"] += suffix
+        env["contamination_domain_id"] += suffix
+        env["search_policy"]["split_protocols"][0]["final_holdout_ref"] += suffix
     env["surface"].update(instruments=[symbol], timeframes=[clock], strategy_spec_ids=[spec_id],
                           data_source_classes=[source_class])
     policy = env["search_policy"]
@@ -169,6 +188,11 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
                                 "evidence": binding(CELL_PATH)}]
     split = policy["split_protocols"][0]
     split.update(development_data_ref=source.identity, development_window="2021-01-01T00:00:00Z/2021-01-11T00:00:00Z")
+    if fixture_window is not None:
+        from datetime import UTC, datetime
+        split["development_window"] = "/".join(
+            datetime.fromtimestamp(window[k]/1000, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for k in ("start_ms", "end_ms"))
     env["content_sha256"] = envelope_hash(env)
     envelope = validate_envelope(env, repo_sha=head)
     intent_raw = intent.model_dump(mode="json")
@@ -182,8 +206,10 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
     intent = intent_model.model_validate_json(json.dumps(intent_raw))
     intent = intent.model_copy(update={"content_sha256": semantic_content_sha256(intent)})
     payload = request.model_dump(mode="json")
-    prefix = "FIXTURE-HISTORICAL" if historical else "TEST-ONLY"
-    payload.update(campaign_id=f"{prefix}-CAMPAIGN", search_id=f"{prefix}-SEARCH",
+    prefix = "FIXTURE-HISTORICAL" if historical else "TEST-ONLY" + suffix
+    if fixture_center is not None:
+        payload.update(max_proposals=2, max_scientific_trials=2, recovery_limit=0, seed=17)
+    payload.update(campaign_id=f"{prefix}-CAMPAIGN", search_id=fixture_search_id or f"{prefix}-SEARCH",
                    intent_sha256=intent.content_sha256, strategy_spec_id=spec_id,
                    strategy_spec_evidence=binding(spec_path), data_identity=source.identity,
                    data_version=version, data_evidence=binding(CELL_PATH), instrument=symbol,
@@ -224,22 +250,23 @@ def _open_cell(authority_db, tmp_path, monkeypatch, symbol, clock, *,
         return repo, store, reader, contract, handoff, historical_request, envelope, controller, None
     custody_request = gate.M1Request.model_validate_json(json.dumps(raw))
     key = Ed25519PrivateKey.generate()
-    custodian = Custodian(record_id="TEST-ONLY-CUSTODIAN", approved_by="Karl", approval_reference="TEST-ONLY",
+    valid_until = now + (3_600_000 if suffix else 600_000)
+    custodian = Custodian(record_id="TEST-ONLY-CUSTODIAN" + suffix, approved_by="Karl", approval_reference="TEST-ONLY",
                           public_key_hex=key.public_key().public_bytes_raw().hex(),
-                          valid_from_ms=now - 60_000, valid_until_ms=now + 600_000)
+                          valid_from_ms=now - 60_000, valid_until_ms=valid_until)
     controller.control("custodian", custodian)
     designation = gate.M1Designation(
-        record_id="TEST-ONLY-DESIGNATION", approved_by="Karl", approval_reference="TEST-ONLY",
-        custodian_id=custodian.record_id, valid_from_ms=now - 60_000, valid_until_ms=now + 600_000,
+        record_id="TEST-ONLY-DESIGNATION" + suffix, approved_by="Karl", approval_reference="TEST-ONLY",
+        custodian_id=custodian.record_id, valid_from_ms=now - 60_000, valid_until_ms=valid_until,
         request=custody_request, protected_mapping_complete=True,
         protected_intervals=(gate.Interval(start_ms=protected_start, end_ms=protected_start + 86_400_000),),
     )
     gate.HistoricalSourceGate(owner_store, repo).designate(designation)
     attestation = gate.HistoricalAttestation(
-        attestation_id="TEST-ONLY-ATTESTATION", custodian_id=custodian.record_id, designation_id=designation.record_id,
+        attestation_id="TEST-ONLY-ATTESTATION" + suffix, custodian_id=custodian.record_id, designation_id=designation.record_id,
         designation_sha256=content_hash(designation.model_dump(mode="json")),
         request_sha256=content_hash(custody_request.model_dump(mode="json")),
-        valid_from_ms=now - 60_000, valid_until_ms=now + 600_000, signature_hex="0" * 128,
+        valid_from_ms=now - 60_000, valid_until_ms=valid_until, signature_hex="0" * 128,
     )
     # Disposable fixture key only. The separate domain cannot sign a historical grant.
     attestation = attestation.model_copy(update={"signature_hex": key.sign(

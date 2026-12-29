@@ -21,6 +21,11 @@ Startup read order:
 
 ## Current Phase / Repo State
 
+- `WP-EDGEPATH-U03-NATIVE-QUANTITATIVE-RESEARCH-INTEGRATION-01` connects verified U02 fixtures to the pinned
+  quantitative worker and the manual M1 TEST_ONLY path. Four cells completed with eight
+  variants. Qualification remains UNKNOWN and real scientific trials remain zero.
+  See `docs/status_entries/WP-EDGEPATH-U03-NATIVE-QUANTITATIVE-RESEARCH-INTEGRATION-01.md`.
+
 - `WP-EDGEPATH-U02-PASSIVE-MARKET-DATA-OBSERVATION-01` adds a manual, offline, noncanonical
   sealing and replay path for public market messages, with one reviewed row per market, clock
   and cutoff. Proof is controlled-fixture engineering only; real capture is not authorized.

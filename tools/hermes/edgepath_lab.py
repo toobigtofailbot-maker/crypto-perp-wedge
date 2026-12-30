@@ -85,6 +85,7 @@ def run(*, root, first, manifest, second, lease, human_invocation=False):
     cohort = first
     try:
         for index in (1, 2):
+            stage = "COHORT"
             check_time(deadline)
             check_space(root)
             previous = records[-1] if records else None
@@ -97,9 +98,11 @@ def run(*, root, first, manifest, second, lease, human_invocation=False):
                 require(cohort.output.parent == root / "two" and cohort.seat == first.seat, "COHORT_PATH")
                 write_json(new_output(root / "manifest2.json"), manifest)
             check_time(deadline)
+            stage = "WORKER"
             verified = quantitative.review(cohort.request, cohort.inputs, cohort.runtime)
             check_time(deadline)
             write_json(new_output(cohort.output), verified.report)
+            stage = "RANKING"
             proposal = reader.plan(cohort, verified, manifest["source"], previous)
             write_json(new_output(root / f"request{index}.json"), proposal)
             if previous:

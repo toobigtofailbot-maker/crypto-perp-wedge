@@ -27,7 +27,7 @@ POLICY = dict(version="cpw_u04_policy_v1", mode="TEST_ONLY", provider="OFF", mod
                         "unmeasured_edge", "coverage_gap"], universe=["BTCUSDT", "ETHUSDT"])
 HOUR = 3_600_000
 DAY = 24 * HOUR
-POLICY["ranking"] = ["lesson_match", "uncovered_clock", "uncovered_market", "uncertainty",
+POLICY["ranking"] = ["lesson_match", "uncovered_clock", "uncovered_market", "new_clock_sample_depth",
                      "smaller_bar_count", "symbol", "clock"]
 POLICY["limits"]["read_seconds"] = 1500
 POLICY["pins"] = graph.PINS
@@ -198,12 +198,16 @@ def plan(cohort, verified, source_hash, previous=None, *, baseline=False):
     submitted = []
     for _ in range(limit):
         covered = used | {tuple(t["cell"]) for t in submitted}
+        clocks = {c for _, c in covered}
+        markets = {s for s, _ in covered}
         for item in eligible:
             symbol, clock = item["cell"]
-            item["priority"] = [int(tuple(item["cell"]) == gap),
-                                int(clock not in {c for _, c in covered}),
-                                int(symbol not in {s for s, _ in covered}),
-                                int(item["uncertainty"] == "UNMEASURED") * item["expected_bars"] // 144,
+            # Once a clock has been sampled, additional bars no longer reduce
+            # clock coverage uncertainty. Prefer the cheaper remaining cell.
+            new_clock = clock not in clocks
+            depth = item["expected_bars"] // 144 if new_clock and item["uncertainty"] == "UNMEASURED" else 0
+            item["priority"] = [int(tuple(item["cell"]) == gap), int(new_clock),
+                                int(symbol not in markets), depth,
                                 -item["expected_bars"]]
         choice = min(eligible, key=lambda t: ([-v for v in t["priority"]], t["cell"]))
         submitted.append(choice)
